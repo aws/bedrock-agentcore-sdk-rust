@@ -1,0 +1,12 @@
+[package]
+name = "bedrock-agentcore"
+version = "0.0.1"
+edition = "2024"
+description = "Amazon Bedrock AgentCore SDK for Rust"
+license = "Apache-2.0"
+repository = "https://github.com/aws/bedrock-agentcore-sdk-rust"
+readme = "README.md"
+keywords = ["aws", "bedrock", "agentcore", "agents"]
+categories = ["api-bindings"]
+
+[dependencies]

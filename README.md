@@ -1,11 +1,8 @@
-## My Project
+# Amazon Bedrock AgentCore SDK for Rust
 
-TODO: Fill this README out!
+The Rust SDK for [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/).
 
-Be sure to:
-
-* Change the title in this README
-* Edit your repository description on GitHub
+This crate is under development.
 
 ## Security
 
@@ -14,4 +11,3 @@ See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more inform
 ## License
 
 This project is licensed under the Apache-2.0 License.
-
