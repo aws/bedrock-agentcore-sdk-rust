@@ -233,6 +233,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -270,8 +271,37 @@ jobs:
           fi
           echo "pr=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "branch=$PR_BRANCH" >> "$GITHUB_OUTPUT"
+      - name: Update the pull request coverage report
+        if: >-
+          always() && steps.report-context.outputs.pr != '' &&
+          hashFiles('target/coverage/summary.md') != '' &&
+          (github.event_name == 'workflow_dispatch' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.report-context.outputs.pr }}
+        run: |
+          {
+            echo '<!-- rust-sdk-coverage -->'
+            cat target/coverage/summary.md
+            echo "[CI run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > target/coverage/pr-comment.md
+          jq -n --rawfile body target/coverage/pr-comment.md '{body: $body}' > target/coverage/pr-comment.json
+          comment=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- rust-sdk-coverage -->")))] | first | .id // empty')
+          if [ -n "$comment" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment" \
+              --input target/coverage/pr-comment.json > /dev/null
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              --input target/coverage/pr-comment.json > /dev/null
+          fi
+      - name: Report Codecov onboarding status
+        if: always() && vars.CODECOV_ENABLED != 'true'
+        run: |
+          echo 'Codecov uploads are disabled. Coverage reports remain available in GitHub. After onboarding the repository, set CODECOV_ENABLED=true as described in docs/coverage.md.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload unit coverage
-        if: always() && hashFiles('target/coverage/unit.info') != ''
+        if: always() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/unit.info') != ''
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
         with:
           files: target/coverage/unit.info
@@ -285,7 +315,7 @@ jobs:
           override_branch: ${{ steps.report-context.outputs.branch }}
           fail_ci_if_error: true
       - name: Upload local integration coverage
-        if: always() && hashFiles('target/coverage/integration-local.info') != ''
+        if: always() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/integration-local.info') != ''
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
         with:
           files: target/coverage/integration-local.info
@@ -299,7 +329,7 @@ jobs:
           override_branch: ${{ steps.report-context.outputs.branch }}
           fail_ci_if_error: true
       - name: Upload container integration coverage
-        if: always() && hashFiles('target/coverage/integration-container.info') != ''
+        if: always() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/integration-container.info') != ''
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
         with:
           files: target/coverage/integration-container.info
@@ -313,7 +343,7 @@ jobs:
           override_branch: ${{ steps.report-context.outputs.branch }}
           fail_ci_if_error: true
       - name: Upload live integration coverage
-        if: always() && hashFiles('target/coverage/integration-live.info') != ''
+        if: always() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/integration-live.info') != ''
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
         with:
           files: target/coverage/integration-live.info

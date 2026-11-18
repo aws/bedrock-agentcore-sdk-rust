@@ -1,6 +1,6 @@
 # Coverage and Codecov
 
-Every pull request and push to `main` runs four coverage suites. The Coverage Report job publishes a table in the GitHub run summary, retains LCOV files in the `sdk-coverage-report` artifact, and uploads them to Codecov.
+Every pull request and push to `main` runs four coverage suites. The Coverage Report job publishes a table in the GitHub run summary, updates one coverage comment on the PR, and retains LCOV files in the `sdk-coverage-report` artifact. Codecov uploads are disabled until the repository has been onboarded and the repository variable `CODECOV_ENABLED` is set to `true`.
 
 | Codecov flag | Code measured |
 | --- | --- |
@@ -9,18 +9,21 @@ Every pull request and push to `main` runs four coverage suites. The Coverage Re
 | `integration-container` | SDK code inside the ARM64 test agent, including graceful process exit |
 | `integration-live` | SDK code inside the agent deployed to AgentCore |
 
-The combined result counts each source line once. Codecov also shows each flag separately, coverage of changed lines, and PR comparisons. Thresholds start as informational while the project establishes a baseline. Upload failures and missing expected reports fail the reporting job.
+The combined result counts each source line once. Once enabled, Codecov also shows each flag separately, coverage of changed lines, and PR comparisons. Thresholds start as informational while the project establishes a baseline. Missing expected reports fail the reporting job. Codecov upload failures also fail it when uploads are enabled.
 
 ## Onboard the repository
 
-1. Sign in to [Codecov](https://app.codecov.io/gh/aws) with the GitHub account that administers this repository.
-2. Enable `aws/bedrock-agentcore-sdk-rust` and grant the Codecov GitHub App access to this private repository. Keep the repository private in Codecov.
+The initial setup defers Codecov onboarding until this repository becomes public. Changing repository visibility does not enable uploads automatically.
+
+1. Once the repository is public, sign in to [Codecov](https://app.codecov.io/gh/aws) with the GitHub account that administers this repository.
+2. Enable `aws/bedrock-agentcore-sdk-rust` and grant the Codecov GitHub App access to the repository.
 3. Use GitHub OIDC for uploads. The reporting job already has `id-token: write` and requests Codecov's OIDC authentication. It has no AWS credentials or integration-test environment.
 4. If the organization instead requires a repository upload token, add it as the GitHub Actions repository secret `CODECOV_TOKEN`. The workflow automatically chooses that token instead of OIDC. Store it in GitHub Secrets, never in a committed file or PR comment.
-5. Run this PR's CI and confirm that all four uploads appear on the tested commit, the Codecov checks appear on the PR, and the Codecov app adds its coverage comment. Organization administrators may need to approve the GitHub App installation or private-repository access.
-6. After merge, the push to `main` establishes the default-branch baseline for later PR comparisons. Once the baseline is accepted, change the informational checks in `codecov.yml` to enforce the team's selected thresholds.
+5. Set the GitHub Actions repository variable `CODECOV_ENABLED` to `true`. For example, run `gh variable set CODECOV_ENABLED --body true --repo aws/bedrock-agentcore-sdk-rust`. Organization administrators may need to approve the GitHub App installation.
+6. Run CI and confirm that all four uploads appear on the tested commit, the Codecov checks appear on the PR, and the Codecov app adds its coverage comment.
+7. A push to `main` or a dispatch for its commit establishes the default-branch baseline for later PR comparisons. Once the baseline is accepted, change the informational checks in `codecov.yml` to enforce the team's selected thresholds.
 
-Private fork PRs receive no cloud credentials. They still produce the local reports, but cannot finish live coverage or authenticated Codecov uploads automatically. After reviewing the fork's exact head commit, a maintainer runs the existing `CI` dispatch with that full SHA. Reports use `TESTED_SHA`, and the deployed test agent verifies its compiled revision. A missing live report is shown as missing, never as passing or zero coverage.
+Fork PRs receive no cloud credentials or write-capable GitHub token. They still produce local reports in the run summary and artifacts, but cannot finish live coverage or post the GitHub comment automatically. After reviewing the fork's exact head commit, a maintainer runs the existing `CI` dispatch with that full SHA. The dispatch finds the matching open PR and updates its coverage comment. Reports use `TESTED_SHA`, and the deployed test agent verifies its compiled revision. A missing live report is shown as missing, never as passing or zero coverage.
 
 ## Local reports
 
