@@ -169,6 +169,7 @@ Resources:
               - bedrock-agentcore:GetAgentRuntime
               - bedrock-agentcore:GetAgentRuntimeEndpoint
               - bedrock-agentcore:InvokeAgentRuntime
+              - bedrock-agentcore:StopRuntimeSession
             Resource:
               - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${FixturePrefix}*
           # Cleanup of a cancelled run finds its runtime by name and checks its tags.

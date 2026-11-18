@@ -8,6 +8,7 @@ version = "0.0.0"
 dependencies = [
  "aws-config",
  "aws-sdk-bedrockagentcore",
+ "axum",
  "bedrock-agentcore",
  "futures-util",
  "http 1.5.0",

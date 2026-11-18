@@ -323,3 +323,27 @@ async fn background_job_keeps_its_session_beyond_the_idle_timeout() {
     );
     assert_eq!(after_job, json!({ "mark": job["mark"], "active": 1, "completed": 0 }));
 }
+
+/// StopRuntimeSession ends the process of a session. The next invocation of the
+/// same session starts a new process of the composed agent, which works as before.
+#[tokio::test]
+async fn stopped_session_starts_again_with_a_new_process() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let session = new_session();
+    let before = invoke(&client, &session, None, json!({ "action": "mark" })).await;
+    assert!(before["mark"].is_string(), "{before}");
+
+    client
+        .stop_runtime_session()
+        .agent_runtime_arn(required_env("AGENT_RUNTIME_ARN"))
+        .runtime_session_id(&session)
+        .send()
+        .await
+        .unwrap_or_else(|error| {
+            panic!("StopRuntimeSession failed: {}", aws_sdk_bedrockagentcore::error::DisplayErrorContext(error))
+        });
+
+    let after = invoke(&client, &session, None, json!({ "action": "jobs" })).await;
+    assert_eq!(after, json!({ "mark": null, "active": 0, "completed": 0 }), "the session kept its process");
+    assert_eq!(invoke(&client, &session, Some("marker"), json!({ "n": 1 })).await["test_marker"], "marker");
+}

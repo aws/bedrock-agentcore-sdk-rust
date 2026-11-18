@@ -40,6 +40,15 @@ impl Server {
         Self { base, shutdown, task }
     }
 
+    /// Sends the shutdown signal and returns what the server returned and how long
+    /// it took from the signal.
+    pub async fn shut_down(self) -> (Result<(), bedrock_agentcore::Error>, Duration) {
+        let signalled = tokio::time::Instant::now();
+        self.shutdown.send(()).unwrap();
+        let result = timeout(DEADLINE, self.task).await.expect("server did not stop").unwrap();
+        (result, signalled.elapsed())
+    }
+
     pub async fn stop(self) {
         self.shutdown.send(()).unwrap();
         timeout(DEADLINE, self.task).await.expect("server did not stop").unwrap().unwrap();

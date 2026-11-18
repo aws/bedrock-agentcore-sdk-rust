@@ -11,6 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use axum::{Router, routing::get};
 use bedrock_agentcore::{
     RequestContext, context,
     runtime::{BedrockAgentCoreApp, Response},
@@ -157,15 +158,26 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
     })
 }
 
+/// A route of the agent itself. It reports the session when the request has one.
+async fn version(ctx: Result<RequestContext, axum::response::Response>) -> String {
+    let session = ctx.map_or("no session".to_owned(), |ctx| ctx.session_id().to_owned());
+    format!("{} for {session}", option_env!("AGENT_REVISION").unwrap_or("unknown"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), bedrock_agentcore::Error> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    // The default limit is 1 MiB and the default heartbeat is 30 seconds. The tests
-    // send a larger payload and wait for a heartbeat.
+    // The app is composed: it has a route of its own next to the routes of the SDK.
+    let routes = Router::new().route("/version", get(version));
+    // The defaults are a 1 MiB body limit, a 30 second heartbeat and a 30 second
+    // shutdown grace period. The tests send a larger payload, wait for a heartbeat
+    // and wait for a shutdown that reaches its deadline.
     BedrockAgentCoreApp::builder()
         .invocation(handle)
+        .routes(routes)
         .body_limit(8 * 1024 * 1024)
         .stream_heartbeat(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(3))
         .build()?
         .run()
         .await

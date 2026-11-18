@@ -20,7 +20,8 @@ use futures_util::stream;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, mpsc},
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
     time::timeout,
 };
 
@@ -239,35 +240,291 @@ async fn slow_reader_stops_the_producer_and_reading_resumes_it() {
     server.stop().await;
 }
 
-#[tokio::test]
-async fn shutdown_waits_for_an_in_flight_invocation() {
-    let (entered_tx, mut entered) = mpsc::channel::<()>(1);
-    let release = Arc::new(Notify::new());
-    let handler = {
-        let release = release.clone();
-        move |payload: Value| {
-            let (entered_tx, release) = (entered_tx.clone(), release.clone());
-            async move {
-                entered_tx.send(()).await?;
-                release.notified().await;
-                Ok::<_, BoxError>(payload)
+const GRACE: Duration = Duration::from_millis(300);
+
+/// A handler for the shutdown tests. The payload selects what it does.
+#[derive(Clone)]
+struct Work {
+    /// Completes what waits when the test sends `true`.
+    release: tokio::sync::watch::Receiver<bool>,
+    /// Tells the test that a handler or a stream source was dropped.
+    dropped: mpsc::Sender<()>,
+    /// The number of invocations that have reached the handler.
+    entered: Arc<AtomicUsize>,
+}
+
+impl Work {
+    fn new() -> (Self, tokio::sync::watch::Sender<bool>, mpsc::Receiver<()>) {
+        let (release, released) = tokio::sync::watch::channel(false);
+        let (dropped, was_dropped) = mpsc::channel(8);
+        (Self { release: released, dropped, entered: Arc::default() }, release, was_dropped)
+    }
+
+    async fn released(mut self) {
+        let _ = self.release.wait_for(|released| *released).await;
+    }
+
+    async fn handle(self, payload: Value, ctx: RequestContext) -> Result<Response, BoxError> {
+        let on_drop = SignalOnDrop(self.dropped.clone());
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(match payload.as_str() {
+            // Replies when released.
+            Some("slow") => {
+                self.released().await;
+                std::mem::forget(on_drop);
+                Response::json("slow done")
             }
+            // One event at once, one more when released, then the end.
+            Some("stream") => {
+                let events = stream::unfold((0, self, on_drop), |(n, work, on_drop)| async move {
+                    match n {
+                        0 => Some((Ok::<_, BoxError>(n), (1, work, on_drop))),
+                        1 => {
+                            work.clone().released().await;
+                            Some((Ok(n), (2, work, on_drop)))
+                        }
+                        _ => {
+                            std::mem::forget(on_drop);
+                            None
+                        }
+                    }
+                });
+                Response::stream(events)
+            }
+            // An endless stream of 64 KiB items.
+            Some("flood") => Response::stream(stream::repeat_with(move || {
+                let _held = &on_drop;
+                Ok::<_, BoxError>("x".repeat(64 * 1024))
+            })),
+            // A tracked background task that ends when released. The reply is immediate.
+            Some("job") => {
+                let guard = ctx.tasks().track("job");
+                tokio::spawn(async move {
+                    // The signal is sent when the task ends, by release or by cancellation.
+                    let (_guard, _on_drop) = (guard, on_drop);
+                    self.released().await;
+                });
+                Response::json("job started")
+            }
+            _ => Response::json("ok"),
+        })
+    }
+}
+
+fn work_app(work: &Work) -> bedrock_agentcore::runtime::Builder {
+    let work = work.clone();
+    BedrockAgentCoreApp::builder()
+        .invocation(move |payload: Value, ctx: RequestContext| work.clone().handle(payload, ctx))
+        .shutdown_grace(GRACE)
+}
+
+/// Sends a request with a JSON string body and returns the open connection.
+async fn raw_request(server: &Server, headers: &str, body: &str) -> tokio::net::TcpStream {
+    let mut stream = tokio::net::TcpStream::connect(server.base.trim_start_matches("http://")).await.unwrap();
+    let request = format!("POST /invocations HTTP/1.1\r\nHost: test\r\n{SESSION}: s\r\n{headers}\r\n{body}");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Reads until the server closes the connection, and returns what arrived.
+async fn read_until_closed(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    let closed = async {
+        let mut buffer = vec![0; 256 * 1024];
+        // A reset connection is closed too.
+        while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+            received.extend_from_slice(&buffer[..read]);
         }
     };
-    let Server { base, shutdown, mut task } = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
-    let request = client().post(format!("{base}/invocations")).header(SESSION, "s").body(r#"{"n":1}"#);
-    let in_flight = tokio::spawn(request.send());
-    timeout(DEADLINE, entered.recv()).await.expect("handler did not start").unwrap();
+    timeout(DEADLINE, closed).await.expect("the server did not close the connection");
+    received
+}
+
+#[tokio::test]
+async fn server_runs_longer_than_its_grace_period_until_the_signal() {
+    let (work, _release, _dropped) = Work::new();
+    let server = Server::start(work_app(&work)).await;
+    // The grace period limits the shutdown, not the uptime.
+    tokio::time::sleep(GRACE + Duration::from_millis(200)).await;
+    assert_eq!(server.invoke(&[(SESSION, "s")], "null").await, (StatusCode::OK, json!("ok")));
+    let (result, _) = server.shut_down().await;
+    result.unwrap();
+
+    // The longest grace period cannot be added to the clock. It means no deadline.
+    let server = Server::start(work_app(&work).shutdown_grace(Duration::MAX)).await;
+    let (result, _) = server.shut_down().await;
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_requests_streams_and_tracked_tasks_that_finish_in_time() {
+    let (work, release, _dropped) = Work::new();
+    let builder = work_app(&work).shutdown_grace(DEADLINE);
+    let Server { base, shutdown, mut task } = Server::start(builder).await;
+    let post = |body: &'static str, accept: &'static str| {
+        client().post(format!("{base}/invocations")).header(SESSION, "s").header("accept", accept).body(body).send()
+    };
+
+    let slow = tokio::spawn(post("\"slow\"", "application/json"));
+    let mut events = SseReader::new(post("\"stream\"", "text/event-stream").await.unwrap());
+    assert_eq!(events.next().await.as_deref(), Some("data: 0"));
+    assert_eq!(post("\"job\"", "application/json").await.unwrap().json::<Value>().await.unwrap(), "job started");
 
     shutdown.send(()).unwrap();
     // The server must still be draining. This interval is the behavior under test.
-    assert!(timeout(Duration::from_millis(200), &mut task).await.is_err(), "server stopped during a request");
+    assert!(
+        timeout(Duration::from_millis(200), &mut task).await.is_err(),
+        "the server stopped while work was in flight"
+    );
 
-    release.notify_one();
-    let response = in_flight.await.unwrap().unwrap();
-    assert_eq!((response.status(), response.json::<Value>().await.unwrap()), (StatusCode::OK, json!({ "n": 1 })));
+    release.send(true).unwrap();
+    assert_eq!(slow.await.unwrap().unwrap().json::<Value>().await.unwrap(), "slow done");
+    assert_eq!((events.next().await.as_deref(), events.next().await), (Some("data: 1"), None));
     timeout(DEADLINE, task).await.expect("server did not stop").unwrap().unwrap();
     assert!(client().get(format!("{base}/ping")).send().await.is_err(), "server still accepts connections");
+}
+
+/// At the end of the grace period the server ends what is still running and returns
+/// `ShutdownTimeout`. Each case leaves one thing running.
+#[tokio::test]
+async fn shutdown_deadline_ends_connections_that_are_still_open() {
+    // (case, request headers, request body, the server must drop a handler or stream source)
+    let cases = [
+        ("handler that does not return", "Content-Length: 6\r\n", "\"slow\"", true),
+        ("stream that does not end", "Accept: text/event-stream\r\nContent-Length: 8\r\n", "\"stream\"", true),
+        // The client stops reading while the server writes an endless stream.
+        ("reader that does not read", "Accept: text/event-stream\r\nContent-Length: 7\r\n", "\"flood\"", true),
+        // The client declares 1000 bytes and sends 6.
+        ("upload that does not finish", "Content-Length: 1000\r\n", "\"slow\"", false),
+    ];
+    for (case, headers, body, drops_work) in cases {
+        let (work, _release, mut dropped) = Work::new();
+        let server = Server::start(work_app(&work)).await;
+        let mut connection = raw_request(&server, headers, body).await;
+        // The deadline counts from the signal, so an uptime beyond the grace period changes nothing.
+        tokio::time::sleep(GRACE + Duration::from_millis(100)).await;
+
+        let (result, elapsed) = server.shut_down().await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::ShutdownTimeout, "{case}");
+        assert!(elapsed >= GRACE && elapsed < GRACE + Duration::from_secs(2), "{case}: shutdown took {elapsed:?}");
+
+        // The server has returned. Its connection is closed and its work is dropped.
+        read_until_closed(&mut connection).await;
+        if drops_work {
+            assert_eq!(timeout(DEADLINE, dropped.recv()).await.expect(case), Some(()), "{case}");
+        }
+    }
+}
+
+/// HTTP/2 runs each request as a stream of one connection, in tasks that the protocol
+/// code spawns. The server owns those tasks too: at the deadline both requests of
+/// the connection are ended.
+#[tokio::test]
+async fn shutdown_deadline_ends_concurrent_streams_of_one_http2_connection() {
+    let (work, _release, mut dropped) = Work::new();
+    let server = Server::start(work_app(&work)).await;
+    let http2 = reqwest::Client::builder().http2_prior_knowledge().timeout(DEADLINE).build().unwrap();
+    let post = |body: &'static str, accept: &'static str| {
+        http2
+            .post(format!("{}/invocations", server.base))
+            .header(SESSION, "s")
+            .header("accept", accept)
+            .body(body)
+            .send()
+    };
+
+    // A stream that does not end and a handler that does not return, at the same time.
+    let stream = post("\"stream\"", "text/event-stream").await.unwrap();
+    assert_eq!(stream.version(), reqwest::Version::HTTP_2);
+    let mut events = SseReader::new(stream);
+    assert_eq!(events.next().await.as_deref(), Some("data: 0"));
+    let slow = tokio::spawn(post("\"slow\"", "application/json"));
+    let both_running = async {
+        while work.entered.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(DEADLINE, both_running).await.expect("the second request did not reach its handler");
+    // A third stream of the same client is answered while the other two are open.
+    let ping = http2.get(format!("{}/ping", server.base)).send().await.unwrap();
+    assert_eq!((ping.version(), ping.status()), (reqwest::Version::HTTP_2, StatusCode::OK));
+
+    let (result, elapsed) = server.shut_down().await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::ShutdownTimeout);
+    assert!(elapsed >= GRACE && elapsed < GRACE + Duration::from_secs(2), "shutdown took {elapsed:?}");
+
+    // The server dropped the stream source and the handler, and both requests fail.
+    for _ in 0..2 {
+        assert_eq!(timeout(DEADLINE, dropped.recv()).await.expect("a request outlived the server"), Some(()));
+    }
+    assert!(slow.await.unwrap().is_err(), "the request that never got a reply did not fail");
+}
+
+/// An application that stops polling the server future, for example by aborting its
+/// task, must not leave connections of the server behind.
+#[tokio::test]
+async fn dropping_the_server_future_ends_its_connections() {
+    let (work, _release, mut dropped) = Work::new();
+    let Server { base, shutdown: _never_signalled, task } = Server::start(work_app(&work)).await;
+    let server = Server { base, shutdown: tokio::sync::oneshot::channel().0, task: tokio::spawn(async { Ok(()) }) };
+    let mut connection = raw_request(&server, "Content-Length: 6\r\n", "\"slow\"").await;
+    // The handler is running: it holds a drop signal that has not fired.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(dropped.try_recv().is_err());
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    read_until_closed(&mut connection).await;
+    assert_eq!(timeout(DEADLINE, dropped.recv()).await.expect("the handler outlived the server"), Some(()));
+}
+
+/// The server does not own a tracked task. It waits for it and reports it, and the
+/// task keeps running.
+#[tokio::test]
+async fn shutdown_reports_a_tracked_task_that_outlasts_the_grace_period() {
+    let (work, release, mut dropped) = Work::new();
+    let server = Server::start(work_app(&work)).await;
+    assert_eq!(server.invoke(&[(SESSION, "s")], "\"job\"").await.1, "job started");
+
+    // No connection is open. Only the background task holds the shutdown back.
+    let (result, elapsed) = server.shut_down().await;
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ShutdownTimeout);
+    assert!(error.to_string().contains("1 tracked background tasks"), "{error}");
+    assert!(elapsed >= GRACE && elapsed < GRACE + Duration::from_secs(2), "shutdown took {elapsed:?}");
+
+    // The task was not cancelled: it is still running and ends when it is released.
+    assert!(dropped.try_recv().is_err(), "the server ended a task that it does not own");
+    release.send(true).unwrap();
+    assert_eq!(timeout(DEADLINE, dropped.recv()).await.expect("the task did not finish"), Some(()));
+}
+
+/// Work that the customer spawned without tracking it does not delay the shutdown
+/// and is not stopped by it.
+#[tokio::test]
+async fn untracked_work_neither_delays_shutdown_nor_is_stopped_by_it() {
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let (done, was_done) = tokio::sync::oneshot::channel::<&'static str>();
+    let channels = Arc::new(std::sync::Mutex::new(Some((finished, done))));
+    let handler = move |_payload: Value| {
+        let (finished, done) = channels.lock().unwrap().take().expect("one invocation");
+        tokio::spawn(async move {
+            let _ = finished.await;
+            let _ = done.send("untracked work finished");
+        });
+        std::future::ready(Ok::<_, BoxError>("started"))
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler).shutdown_grace(DEADLINE)).await;
+    assert_eq!(server.invoke(&[(SESSION, "s")], "{}").await.1, "started");
+
+    let (result, elapsed) = server.shut_down().await;
+    result.unwrap();
+    assert!(elapsed < Duration::from_secs(2), "shutdown waited {elapsed:?} for work that is not tracked");
+    finish.send(()).unwrap();
+    assert_eq!(
+        timeout(DEADLINE, was_done).await.expect("the untracked work was stopped"),
+        Ok("untracked work finished")
+    );
 }
 
 #[tokio::test]

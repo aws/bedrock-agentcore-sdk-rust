@@ -17,6 +17,7 @@ live = ["dep:aws-config", "dep:aws-sdk-bedrockagentcore"]
 [dependencies]
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
 aws-sdk-bedrockagentcore = { version = "1", optional = true }
+axum = { version = "0.8.9", default-features = false }
 bedrock-agentcore = { path = ".." }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
