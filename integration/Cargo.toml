@@ -1,0 +1,18 @@
+# Black-box tests that drive a built agent image: locally through Docker and
+# deployed through the AgentCore InvokeAgentRuntime API. This package is not
+# part of the published crate and keeps its own lock file.
+[package]
+name = "agentcore-integration-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-bedrockagentcore = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+uuid = { version = "1", features = ["v4"] }

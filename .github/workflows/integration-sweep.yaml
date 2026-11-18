@@ -1,0 +1,41 @@
+name: Integration Fixture Sweep
+
+# Removes test fixtures that a cancelled or lost CI run left behind. A fixture
+# is removed only when its tags name this repository and its expiry has passed.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: List expired fixtures without deleting them
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: Sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: integration-tests
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.INTEGRATION_GITHUB_ROLE_ARN }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - name: Remove expired fixtures
+        env:
+          FIXTURE_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry-run && '1' || '' }}
+        run: integration/fixture.sh sweep

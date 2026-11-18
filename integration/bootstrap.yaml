@@ -1,0 +1,220 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  One-time bootstrap for the bedrock-agentcore-sdk-rust integration tests: the
+  ECR repository for test images, the execution role of deployed test agents,
+  and the role that GitHub Actions assumes through OIDC. Deploy it with an
+  administrator identity. The CI role cannot change any resource in this stack.
+
+Parameters:
+  GitHubSubject:
+    Type: String
+    Description: >
+      Exact OIDC subject of the workflow job. It names the repository and the
+      GitHub environment, for example
+      repo:<org>/<repo>:environment:integration-tests. Repositories that use
+      immutable subjects carry numeric IDs in this value.
+  GitHubRepository:
+    Type: String
+    Default: aws/bedrock-agentcore-sdk-rust
+    Description: Value of the repository tag that every test runtime must carry.
+  GitHubOidcProviderArn:
+    Type: String
+    Description: ARN of the existing IAM OIDC provider for token.actions.githubusercontent.com.
+  GitHubRoleName:
+    Type: String
+    Default: AgentCoreRustSdkIntegrationGitHubRole
+  RuntimeRoleName:
+    Type: String
+    Default: AgentCoreRustSdkIntegrationRuntimeRole
+  FixturePrefix:
+    Type: String
+    Default: rustsdk_ci_
+    Description: Name prefix of every runtime that the tests create. The CI role can act only on runtimes with this prefix.
+  RepositoryName:
+    Type: String
+    Default: agentcore-rust-sdk-integration
+
+Resources:
+  ImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      EmptyOnDelete: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [{
+              "rulePriority": 1,
+              "description": "Remove test images that a cancelled run left behind",
+              "selection": {"tagStatus": "any", "countType": "sinceImagePushed", "countUnit": "days", "countNumber": 1},
+              "action": {"type": "expire"}
+            }]
+          }
+
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RuntimeRoleName
+      Description: Execution role of the test agents deployed by the bedrock-agentcore-sdk-rust integration tests.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*
+      Policies:
+        - PolicyName: runtime-execution
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PullTestImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt ImageRepository.Arn
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: WriteAgentLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:DescribeLogStreams
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${FixturePrefix}*
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${FixturePrefix}*:log-stream:*
+              - Sid: FindLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+
+  FixturePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets the integration tests push a test image and create, invoke and delete their own AgentCore runtimes.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EcrLogin
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: "*"
+          - Sid: PushAndRemoveTestImages
+            Effect: Allow
+            Action:
+              - ecr:BatchCheckLayerAvailability
+              - ecr:BatchDeleteImage
+              - ecr:BatchGetImage
+              - ecr:CompleteLayerUpload
+              - ecr:DescribeImages
+              - ecr:InitiateLayerUpload
+              - ecr:PutImage
+              - ecr:UploadLayerPart
+            Resource: !GetAtt ImageRepository.Arn
+          # CreateAgentRuntime has no resource type, so the name prefix cannot scope
+          # it. The repository tag is required at creation instead.
+          - Sid: CreateTaggedRuntimes
+            Effect: Allow
+            Action: bedrock-agentcore:CreateAgentRuntime
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/repository: !Ref GitHubRepository
+                aws:RequestedRegion: !Ref AWS::Region
+          # CreateAgentRuntime also creates and tags a workload identity whose name
+          # starts with the runtime name, and tags the runtime. The service checks
+          # the runtime tagging against runtime/*.
+          - Sid: TagAtCreation
+            Effect: Allow
+            Action: bedrock-agentcore:TagResource
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${FixturePrefix}*
+            Condition:
+              StringEquals:
+                aws:RequestTag/repository: !Ref GitHubRepository
+          # DeleteAgentRuntime removes that workload identity with the caller's permission.
+          - Sid: ManageRuntimeWorkloadIdentity
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:CreateWorkloadIdentity
+              - bedrock-agentcore:DeleteWorkloadIdentity
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${FixturePrefix}*
+          # CreateAgentRuntime creates the DEFAULT endpoint with this permission.
+          # The service checks it against runtime/* and without request tags, so
+          # neither the name prefix nor the tag condition can scope it.
+          - Sid: CreateDefaultEndpoint
+            Effect: Allow
+            Action: bedrock-agentcore:CreateAgentRuntimeEndpoint
+            Resource: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/*
+          - Sid: ManageOwnRuntimes
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:DeleteAgentRuntime
+              - bedrock-agentcore:DeleteAgentRuntimeEndpoint
+              - bedrock-agentcore:GetAgentRuntime
+              - bedrock-agentcore:GetAgentRuntimeEndpoint
+              - bedrock-agentcore:InvokeAgentRuntime
+              - bedrock-agentcore:ListTagsForResource
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${FixturePrefix}*
+          - Sid: FindStaleRuntimes
+            Effect: Allow
+            Action: bedrock-agentcore:ListAgentRuntimes
+            Resource: "*"
+          - Sid: PassOnlyTheTestRuntimeRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt RuntimeRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: bedrock-agentcore.amazonaws.com
+          - Sid: ReadAndRemoveTestLogs
+            Effect: Allow
+            Action:
+              - logs:DeleteLogGroup
+              - logs:FilterLogEvents
+            Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${FixturePrefix}*
+
+  GitHubRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref GitHubRoleName
+      Description: Assumed by the bedrock-agentcore-sdk-rust integration test workflow through GitHub OIDC.
+      MaxSessionDuration: 3600
+      ManagedPolicyArns:
+        - !Ref FixturePolicy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubject
+
+Outputs:
+  GitHubRoleArn:
+    Value: !GetAtt GitHubRole.Arn
+  RuntimeRoleArn:
+    Value: !GetAtt RuntimeRole.Arn
+  RepositoryUri:
+    Value: !GetAtt ImageRepository.RepositoryUri
+  FixturePolicyArn:
+    Value: !Ref FixturePolicy

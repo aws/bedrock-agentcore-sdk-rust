@@ -4,13 +4,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Tests one reviewed commit with cloud access. Use it for the head commit of a
+  # fork pull request after reading that commit.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of the reviewed commit to test
+        required: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+env:
+  TESTED_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+  IMAGE: agentcore-rust-sdk-echo:local
 
 jobs:
   build-and-test:
@@ -18,9 +29,142 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
       - name: Build
         run: just build
       - name: Test
         run: just test
+      - name: Check
+        run: just check
+      - name: Test on the minimum supported Rust version
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" test --all-targets --locked
+      - name: Test the fixture script
+        run: just test-fixture-script
+
+  container:
+    name: Container Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install -y just
+      # The runner is x86. Emulation is needed to run the arm64 image, not to build it.
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: Build the arm64 agent image
+        run: just image
+      - name: Test the container
+        run: just test-container
+      - name: Save the tested image
+        run: |
+          docker image inspect --format '{{.Id}}' "$IMAGE" | tee image-id
+          docker save "$IMAGE" --output image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-image
+          path: |
+            image.tar
+            image-id
+          retention-days: 1
+
+  live:
+    name: Live Integration Test
+    needs: container
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: integration-tests
+    permissions:
+      contents: read
+      id-token: write
+      statuses: write
+    env:
+      AWS_REGION: us-west-2
+      FIXTURE_MANIFEST: ${{ github.workspace }}/fixture-manifest.json
+      FIXTURE_REPOSITORY: ${{ github.repository }}
+      ECR_REPOSITORY_URI: ${{ secrets.INTEGRATION_ECR_REPOSITORY_URI }}
+      RUNTIME_ROLE_ARN: ${{ secrets.INTEGRATION_RUNTIME_ROLE_ARN }}
+    steps:
+      # A missing setting must fail this job. A skipped live test is not a passing one.
+      - name: Require cloud test configuration
+        env:
+          ROLE_ARN: ${{ secrets.INTEGRATION_GITHUB_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ] || [ -z "$ECR_REPOSITORY_URI" ] || [ -z "$RUNTIME_ROLE_ARN" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::Cloud credentials are not available to this run. See integration/README.md. A fork pull request gets no credentials: a maintainer reviews its head commit and runs this workflow with workflow_dispatch and that SHA."
+            exit 1
+          fi
+          [[ "$TESTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full commit SHA"; exit 1; }
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install -y just
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-image
+      - name: Load the tested image
+        run: |
+          docker load --input image.tar
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$(cat image-id)"
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.INTEGRATION_GITHUB_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Deploy the fixture
+        env:
+          AGENT_IMAGE: ${{ env.IMAGE }}
+          AGENT_REVISION: ${{ env.TESTED_SHA }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          export FIXTURE_OWNER="pr${PR_NUMBER:-0}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          integration/fixture.sh deploy
+          echo "AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST")" >>"$GITHUB_ENV"
+      - name: Test the deployed agent
+        run: just test-live
+      - name: Print agent logs
+        if: failure()
+        run: integration/fixture.sh logs
+      - name: Remove the fixture
+        if: always()
+        run: integration/fixture.sh cleanup
+      - name: Remove expired fixtures of earlier runs
+        if: always()
+        run: integration/fixture.sh sweep
+      - name: Record tested revision, image and fixture
+        if: always()
+        run: |
+          {
+            echo "### Live integration test"
+            echo "- Tested commit: \`$TESTED_SHA\`"
+            echo "- Image ID: \`$(cat image-id 2>/dev/null)\`"
+            echo '```json'
+            jq 'del(.runtime_arn)' "$FIXTURE_MANIFEST" 2>/dev/null || echo '{"fixture": "not created"}'
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fixture-manifest
+          path: ${{ env.FIXTURE_MANIFEST }}
+          if-no-files-found: ignore
+      # A dispatched run is not attached to the pull request. This status shows
+      # its result on the tested commit.
+      - name: Report the result on the tested commit
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$TESTED_SHA" -f state="$STATE" \
+            -f context="Live Integration Test (reviewed dispatch)" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
