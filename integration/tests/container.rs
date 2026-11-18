@@ -77,6 +77,27 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
     let status = status.send().await.unwrap();
     assert_eq!((status.status().as_u16(), status.json::<Value>().await.unwrap()), (422, json!({ "status": 422 })));
 
+    // The client reads the start of a 10 minute stream and disconnects. The agent
+    // must drop the source of the stream when its connection closes.
+    let active = || async {
+        let request = client.post(format!("{base}/invocations")).header(SESSION, "s").body(r#"{"action":"producers"}"#);
+        request.send().await.unwrap().json::<Value>().await.unwrap()["active"].clone()
+    };
+    let stream = client
+        .post(format!("{base}/invocations"))
+        .header(SESSION, "s")
+        .header("accept", "text/event-stream")
+        .body(r#"{"action":"stream","count":1200,"delay_ms":500}"#);
+    let mut stream = stream.send().await.unwrap();
+    assert!(stream.chunk().await.unwrap().is_some());
+    assert_eq!(active().await, json!(1));
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while active().await != json!(0) {
+        assert!(Instant::now() < deadline, "the agent still streams after the client disconnected");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // Docker sends SIGTERM, then SIGKILL after 20 seconds. Exit code 0 shows that
     // the server stopped by itself on SIGTERM.
     docker(&["stop", "--time", "20", id]);

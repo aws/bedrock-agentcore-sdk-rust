@@ -9,6 +9,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-bedrockagentcore",
  "bedrock-agentcore",
+ "futures-util",
  "http 1.5.0",
  "reqwest",
  "serde",

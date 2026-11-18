@@ -2,10 +2,21 @@
 
 mod common;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use bedrock_agentcore::{ErrorKind, RequestContext, context, runtime::BedrockAgentCoreApp};
+use bedrock_agentcore::{
+    ErrorKind, RequestContext, context,
+    runtime::{BedrockAgentCoreApp, Response},
+};
 use common::*;
+use futures_util::stream;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::{
@@ -114,6 +125,117 @@ async fn repeated_accept_fields_are_one_list() {
         assert!(response.contains(&format!("content-type: {content_type}\r\n")), "{accept:?}: {response}");
         assert!(response.ends_with(&format!("\r\n\r\n{body}")), "{accept:?}: {response}");
     }
+    server.stop().await;
+}
+
+/// Tells the test when the server drops the source of a stream.
+struct SignalOnDrop(mpsc::Sender<()>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+/// Opens a streaming invocation over the socket.
+async fn open_stream(server: &Server) -> reqwest::Response {
+    let response = server.send("POST", "/invocations", &[(SESSION, "s"), ("accept", "text/event-stream")], "{}").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    response
+}
+
+/// Reads one transport chunk of a stream that has not ended.
+async fn read_some(response: &mut reqwest::Response) {
+    timeout(DEADLINE, response.chunk()).await.expect("no data arrived").unwrap().expect("the stream ended");
+}
+
+/// The record reader must not depend on how the transport cuts the bytes.
+#[test]
+fn sse_records_are_assembled_from_fragmented_and_coalesced_bytes() {
+    let stream = "data: \"é\"\n\n:\n\nevent: error\ndata: {}\n\ndata: tail".as_bytes();
+    let records = ["data: \"é\"", ":", "event: error\ndata: {}"];
+    // Every way to cut the bytes in two, including inside "é" and inside a blank line.
+    for cut in 0..=stream.len() {
+        let (mut buffer, mut seen) = (Vec::new(), Vec::new());
+        for fragment in [&stream[..cut], &stream[cut..]] {
+            buffer.extend_from_slice(fragment);
+            while let Some(record) = take_sse_record(&mut buffer) {
+                seen.push(record);
+            }
+        }
+        assert_eq!(seen, records, "cut at {cut}");
+        assert_eq!(buffer, b"data: tail", "cut at {cut}");
+    }
+}
+
+#[tokio::test]
+async fn stream_reaches_the_client_before_the_source_continues_and_stops_on_disconnect() {
+    let (items, receiver) = mpsc::channel::<u32>(1);
+    let receiver = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let (dropped, mut source_dropped) = mpsc::channel::<()>(1);
+    let handler = move |_payload: Value| {
+        let state = (receiver.lock().unwrap().take().expect("one invocation"), SignalOnDrop(dropped.clone()));
+        let events = stream::unfold(state, |(mut receiver, dropped)| async move {
+            receiver.recv().await.map(|n| (Ok::<_, BoxError>(json!({ "n": n })), (receiver, dropped)))
+        });
+        std::future::ready(Ok::<_, BoxError>(Response::stream(events)))
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+    let mut events = SseReader::new(open_stream(&server).await);
+
+    // The client holds event 1 while the source has not produced event 2 yet.
+    for n in [1, 2] {
+        items.send(n).await.unwrap();
+        assert_eq!(events.next().await, Some(format!("data: {{\"n\":{n}}}")));
+    }
+
+    // The source now waits for an item that never comes. The client disconnects.
+    drop(events);
+    assert_eq!(timeout(DEADLINE, source_dropped.recv()).await.expect("the source was not dropped"), Some(()));
+    server.stop().await;
+}
+
+/// The server pulls from the source only as fast as the connection takes data.
+#[tokio::test]
+async fn slow_reader_stops_the_producer_and_reading_resumes_it() {
+    let produced = Arc::new(AtomicUsize::new(0));
+    let counter = produced.clone();
+    let handler = move |_payload: Value| {
+        let counter = counter.clone();
+        // An endless stream of 64 KiB items.
+        let events = stream::repeat_with(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, BoxError>("x".repeat(64 * 1024))
+        });
+        std::future::ready(Ok::<_, BoxError>(Response::stream(events)))
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+    let mut response = open_stream(&server).await;
+    // This test counts production, not events, so it reads raw transport chunks.
+    read_some(&mut response).await;
+
+    // The client reads nothing. Production must stop once the transport buffers are full.
+    let stalled_at = async {
+        loop {
+            let before = produced.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if produced.load(Ordering::SeqCst) == before {
+                return before;
+            }
+        }
+    };
+    let stalled_at = timeout(DEADLINE, stalled_at).await.expect("the producer never stopped");
+    assert!(stalled_at < 2_000, "{stalled_at} items of 64 KiB were produced for a client that reads nothing");
+
+    // Reading again lets the producer continue.
+    let resumed = async {
+        while produced.load(Ordering::SeqCst) <= stalled_at {
+            read_some(&mut response).await;
+        }
+    };
+    timeout(DEADLINE, resumed).await.expect("the producer did not resume");
+    drop(response);
     server.stop().await;
 }
 

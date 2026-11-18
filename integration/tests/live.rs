@@ -3,6 +3,8 @@
 //! Settings: `AGENT_RUNTIME_ARN`, `EXPECTED_REVISION` and AWS credentials with
 //! a region.
 
+use std::time::{Duration, Instant};
+
 use agentcore_integration_tests::required_env;
 use aws_sdk_bedrockagentcore::{Client, primitives::Blob};
 use serde_json::{Value, json};
@@ -52,6 +54,67 @@ async fn invoke(client: &Client, session: &str, custom: Option<&'static str>, pa
         });
     assert_eq!(content_type, "application/json");
     serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}: {body:?}"))
+}
+
+/// A streaming reply read as SSE records. A chunk from the service can hold part of
+/// a record or several records, so bytes are buffered until a record is complete.
+struct Events {
+    body: aws_sdk_bedrockagentcore::primitives::ByteStream,
+    buffer: Vec<u8>,
+}
+
+impl Events {
+    /// Starts a streaming invocation of the agent's `stream` action.
+    async fn open(client: &Client, session: &str, fields: Value) -> Self {
+        let mut payload = json!({ "action": "stream" });
+        payload.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let output = client
+            .invoke_agent_runtime()
+            .agent_runtime_arn(required_env("AGENT_RUNTIME_ARN"))
+            .runtime_session_id(session)
+            .content_type("application/json")
+            .accept("text/event-stream")
+            .payload(Blob::new(payload.to_string()))
+            .send()
+            .await
+            .unwrap_or_else(|error| {
+                panic!("InvokeAgentRuntime failed: {}", aws_sdk_bedrockagentcore::error::DisplayErrorContext(error))
+            });
+        assert!(output.content_type.starts_with("text/event-stream"), "{}", output.content_type);
+        Self { body: output.response, buffer: Vec::new() }
+    }
+
+    /// The next record without its final blank line, or `None` at the end of the stream.
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            if let Some(end) = self.buffer.windows(2).position(|window| window == b"\n\n") {
+                let record: Vec<u8> = self.buffer.drain(..end + 2).take(end).collect();
+                return Some(String::from_utf8(record).unwrap());
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(60), self.body.next()).await.expect("no data arrived");
+            match chunk {
+                Some(bytes) => self.buffer.extend_from_slice(&bytes.unwrap()),
+                None => {
+                    assert!(self.buffer.is_empty(), "the stream ended inside a record: {:?}", self.buffer);
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// The next data event as JSON. Heartbeat comments before it are counted.
+    async fn next_data(&mut self, heartbeats: &mut u32) -> Option<Value> {
+        loop {
+            let record = self.next().await?;
+            match record.strip_prefix("data: ") {
+                Some(data) => return Some(serde_json::from_str(data).unwrap()),
+                None => {
+                    assert_eq!(record, ":", "expected a data event or a heartbeat comment");
+                    *heartbeats += 1;
+                }
+            }
+        }
+    }
 }
 
 fn new_session() -> String {
@@ -154,4 +217,78 @@ async fn payload_above_the_default_body_limit_is_accepted_when_the_limit_is_rais
     let size = 2 * 1024 * 1024;
     let reply = invoke(&client, &new_session(), None, json!({ "action": "size", "data": "x".repeat(size) })).await;
     assert_eq!(reply, json!({ "size": size }));
+}
+
+/// The agent waits 2.5 seconds before each of 3 items and sends a heartbeat every second.
+#[tokio::test]
+async fn stream_arrives_one_event_at_a_time_with_heartbeats_in_quiet_intervals() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let session = new_session();
+    let mut events = Events::open(&client, &session, json!({ "count": 3, "delay_ms": 2500 })).await;
+
+    let (mut heartbeats, mut arrivals) = (0, Vec::new());
+    for n in 0..3 {
+        let item = events.next_data(&mut heartbeats).await.expect("the stream ended early");
+        // The agent read the session from its ambient context while the stream ran.
+        assert_eq!(item, json!({ "n": n, "session_id": session }));
+        arrivals.push(Instant::now());
+    }
+    assert_eq!(events.next().await, None);
+
+    // A reply that was buffered until its end would arrive at once.
+    for pair in arrivals.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(gap >= Duration::from_millis(1500), "two events arrived {gap:?} apart");
+    }
+    assert!(heartbeats >= 3, "{heartbeats} heartbeat comments arrived in 7.5 quiet seconds");
+}
+
+#[tokio::test]
+async fn stream_failure_reaches_the_caller_as_the_final_error_event() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let mut events = Events::open(&client, &new_session(), json!({ "count": 5, "fail_at": 2 })).await;
+    let mut records = Vec::new();
+    while let Some(record) = events.next().await {
+        records.push(record);
+    }
+    records.retain(|record| record != ":");
+    let data = |n: u32| events_data(n, &records);
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert_eq!((data(0), data(1)), (json!(0), json!(1)));
+    assert_eq!(records[2], "event: error\ndata: {\"error\":\"deliberate stream failure\"}");
+}
+
+fn events_data(index: u32, records: &[String]) -> Value {
+    let record = &records[index as usize];
+    serde_json::from_str::<Value>(record.strip_prefix("data: ").unwrap()).unwrap()["n"].clone()
+}
+
+/// The agent counts the streams whose source is still alive. One session reaches
+/// one agent process, so the count belongs to this test.
+///
+/// AgentCore Runtime does not close its connection to the agent when the caller of
+/// InvokeAgentRuntime disconnects: observed on 2026-11-18, it read a 120 second
+/// stream to its end. This test therefore does not expect the stream to stop early.
+/// It checks that the stream ends by itself, leaves no source behind and leaves the
+/// session usable. `tests/contract.rs` and the container test show that the agent
+/// drops the source at once when its own connection closes.
+#[tokio::test]
+async fn stream_whose_caller_disconnects_ends_and_leaves_no_source_behind() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let session = new_session();
+    let producers =
+        || async { invoke(&client, &session, None, json!({ "action": "producers" })).await["active"].clone() };
+
+    // The stream runs for 10 seconds.
+    let mut events = Events::open(&client, &session, json!({ "count": 20, "delay_ms": 500 })).await;
+    events.next_data(&mut 0).await.expect("the stream ended early");
+    assert_eq!(producers().await, json!(1));
+    drop(events);
+    println!("active stream sources right after the caller disconnected: {}", producers().await);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while producers().await != json!(0) {
+        assert!(Instant::now() < deadline, "a stream of 10 seconds still has a source after 60 seconds");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }

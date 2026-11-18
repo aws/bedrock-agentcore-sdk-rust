@@ -56,6 +56,22 @@ impl Server {
         (status, response.json().await.unwrap())
     }
 
+    /// A request with no expectation about the reply.
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<reqwest::Body>,
+    ) -> reqwest::Response {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut request = client().request(method, format!("{}{path}", self.base)).body(body);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send().await.unwrap()
+    }
+
     /// Sends raw bytes on a new connection, closes the write side and returns the reply.
     pub async fn raw(&self, request: &[u8]) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -72,5 +88,43 @@ impl Server {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
         response.json().await.unwrap()
+    }
+}
+
+/// Removes the first complete SSE record from `buffer` and returns its text without
+/// the blank line that ends it. Bytes of an incomplete record stay in the buffer.
+pub fn take_sse_record(buffer: &mut Vec<u8>) -> Option<String> {
+    let end = buffer.windows(2).position(|window| window == b"\n\n")?;
+    let record: Vec<u8> = buffer.drain(..end + 2).take(end).collect();
+    Some(String::from_utf8(record).expect("an SSE record is UTF-8"))
+}
+
+/// Reads a streaming reply as SSE records. A transport chunk can hold part of a
+/// record or several records, so the bytes are buffered until a record is complete.
+pub struct SseReader {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl SseReader {
+    pub fn new(response: reqwest::Response) -> Self {
+        Self { response, buffer: Vec::new() }
+    }
+
+    /// The next record, or `None` when the stream has ended.
+    pub async fn next(&mut self) -> Option<String> {
+        loop {
+            if let Some(record) = take_sse_record(&mut self.buffer) {
+                return Some(record);
+            }
+            let chunk = timeout(DEADLINE, self.response.chunk()).await.expect("no data arrived").unwrap();
+            match chunk {
+                Some(bytes) => self.buffer.extend_from_slice(&bytes),
+                None => {
+                    assert!(self.buffer.is_empty(), "the stream ended inside a record: {:?}", self.buffer);
+                    return None;
+                }
+            }
+        }
     }
 }

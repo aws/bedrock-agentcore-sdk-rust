@@ -6,8 +6,12 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use bedrock_agentcore::{RequestContext, runtime::BedrockAgentCoreApp};
+use bedrock_agentcore::{
+    RequestContext,
+    runtime::{BedrockAgentCoreApp, Response},
+};
 use common::*;
+use futures_util::stream;
 use reqwest::StatusCode;
 use serde_json::Value;
 
@@ -27,7 +31,7 @@ impl std::io::Write for LogBuffer {
 
 /// This test runs on one thread, so the thread-default subscriber sees the server's events.
 #[tokio::test]
-async fn logs_carry_ids_and_error_reasons_but_no_credentials() {
+async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_invocation() {
     let logs = LogBuffer::default();
     let buffer = logs.clone();
     let writer = logs.clone();
@@ -50,6 +54,64 @@ async fn logs_carry_ids_and_error_reasons_but_no_credentials() {
     let (status, debug) = server.invoke(&headers, r#"{"prompt":"SECRET-PAYLOAD"}"#).await;
     assert_eq!(status, StatusCode::OK);
     server.stop().await;
+    let taken = |logs: &LogBuffer| String::from_utf8(std::mem::take(&mut *logs.0.lock().unwrap())).unwrap();
+    let first = taken(&logs);
+
+    // A stream logs one outcome for its whole lifetime: when it ends, when it fails
+    // and when the client leaves before its end.
+    let (release, gate) = tokio::sync::watch::channel(false);
+    let streaming = move |payload: Value| {
+        let gate = gate.clone();
+        let events = stream::unfold(0, move |n| {
+            let (payload, mut gate) = (payload.clone(), gate.clone());
+            async move {
+                match (n, payload.as_str()) {
+                    (0, _) => Some((Ok(n), n + 1)),
+                    (_, Some("ends")) => None,
+                    (_, Some("fails")) => Some((Err(BoxError::from("the model stopped")), n + 1)),
+                    // Waits until the test has disconnected, then ends.
+                    _ => gate.wait_for(|released| *released).await.ok().and(None),
+                }
+            }
+        });
+        std::future::ready(Ok::<_, BoxError>(Response::stream(events)))
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(streaming)).await;
+    let stream_headers = [(SESSION, "session-123"), ("accept", "text/event-stream")];
+    // (payload, what the log must say once)
+    let cases = [
+        ("\"ends\"", "invocation completed"),
+        ("\"fails\"", "the response stream failed"),
+        ("\"waits\"", "invocation response dropped before its end"),
+    ];
+    let mut stream_logs = Vec::new();
+    for (payload, message) in cases {
+        let mut events = SseReader::new(server.send("POST", "/invocations", &stream_headers, payload).await);
+        assert_eq!(events.next().await.as_deref(), Some("data: 0"));
+        if payload == "\"waits\"" {
+            // The client leaves while the source waits.
+            drop(events);
+        } else {
+            while events.next().await.is_some() {}
+        }
+        // The server logs the outcome after the client has seen the end of the body.
+        let logged = async {
+            while !String::from_utf8_lossy(&logs.0.lock().unwrap()).contains(message) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(DEADLINE, logged).await.unwrap_or_else(|_| panic!("{payload}: no log line: {message}"));
+        stream_logs.push(taken(&logs));
+    }
+    release.send(true).unwrap();
+    server.stop().await;
+    for ((payload, message), log) in cases.iter().zip(&stream_logs) {
+        assert_eq!(log.matches(message).count(), 1, "{payload}: {log}");
+        let outcomes = ["invocation completed", "invocation failed", "dropped before its end", "body failed"];
+        assert_eq!(outcomes.iter().map(|outcome| log.matches(outcome).count()).sum::<usize>(), 1, "{payload}: {log}");
+        assert!(log.contains("session-123"), "{payload}: {log}");
+    }
+    logs.0.lock().unwrap().extend_from_slice(first.as_bytes());
 
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     for text in [debug.as_str().unwrap(), logs.as_str()] {
