@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -38,7 +39,7 @@ def sdk_path(filename):
 
 def normalize(text):
     records = []
-    for record in text.split("end_of_record"):
+    for record in re.split(r"(?m)^end_of_record\r?$", text):
         lines = record.strip().splitlines()
         sources = [line[3:] for line in lines if line.startswith("SF:")]
         if not sources:

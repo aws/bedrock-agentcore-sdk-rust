@@ -26,6 +26,10 @@ class CoverageTests(unittest.TestCase):
         report = "SF:src/lib.rs\nDA:1,0\nDA:1,3\nDA:2,0\nend_of_record\n"
         self.assertEqual(line_hits(report), {("src/lib.rs", 1): 3, ("src/lib.rs", 2): 0})
 
+    def test_record_terminator_in_a_function_name_does_not_split_the_record(self):
+        report = "SF:src/lib.rs\nFN:1,is_end_of_record\nFNDA:1,is_end_of_record\nDA:1,1\nend_of_record\n"
+        self.assertEqual(normalize(report), report)
+
     def test_missing_sdk_data_and_malformed_records_fail(self):
         cases = (
             "",

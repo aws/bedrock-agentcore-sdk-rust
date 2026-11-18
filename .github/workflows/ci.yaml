@@ -288,7 +288,7 @@ jobs:
           } > target/coverage/pr-comment.md
           jq -n --rawfile body target/coverage/pr-comment.md '{body: $body}' > target/coverage/pr-comment.json
           comment=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-            --jq '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- rust-sdk-coverage -->")))] | first | .id // empty')
+            | jq -r '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- rust-sdk-coverage -->")))] | first | .id // empty')
           if [ -n "$comment" ]; then
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment" \
               --input target/coverage/pr-comment.json > /dev/null
