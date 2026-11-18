@@ -29,6 +29,7 @@
 //! with an `Allow` header and an empty body.
 
 mod body;
+mod extract;
 mod handler;
 mod headers;
 mod invocations;
@@ -43,6 +44,7 @@ use std::{fmt, net::SocketAddr, time::Duration};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
+    middleware,
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -72,6 +74,8 @@ pub struct Builder {
     bind: Option<SocketAddr>,
     body_limit: usize,
     stream_heartbeat: Duration,
+    shutdown_grace: Duration,
+    routes: Vec<Router>,
 }
 
 impl Builder {
@@ -128,12 +132,41 @@ impl Builder {
         self
     }
 
+    /// Sets how long a shutdown waits for requests in flight and tracked background
+    /// tasks. The default is 30 seconds. See [`BedrockAgentCoreApp::run`].
+    ///
+    /// With `Duration::MAX` the shutdown has no deadline and waits until everything
+    /// has finished.
+    pub fn shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
+        self
+    }
+
+    /// Adds routes of your own to the app. Call it more than once to add more.
+    ///
+    /// Handlers of these routes can take [`RequestContext`](crate::RequestContext) as
+    /// an argument and can read it with [`context::current`](crate::context::current),
+    /// when the request carries the session header. Supply the state of `routes` with
+    /// `Router::with_state` before you pass it.
+    ///
+    /// With routes of your own, the app has no JSON `404` for unknown paths: the
+    /// fallback of `routes` applies, or axum's empty `404`. At most one of the routers
+    /// that you give can have a fallback. [`BedrockAgentCoreApp::router`] describes how
+    /// that fallback combines with another router.
+    pub fn routes(mut self, routes: Router) -> Self {
+        // The routers are combined in `build`, which reports a conflict as an error.
+        self.routes.push(routes);
+        self
+    }
+
     /// Builds the app.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidConfig`] when no invocation handler is set or the
-    /// stream heartbeat interval is zero.
+    /// Returns [`ErrorKind::InvalidConfig`] when no invocation handler is set, the
+    /// stream heartbeat interval is zero, or the routers given to
+    /// [`routes`](Self::routes) cannot be combined: a route has the path and method of
+    /// another route, or two of the routers have a fallback.
     pub fn build(self) -> Result<BedrockAgentCoreApp, Error> {
         let handler = self.handler.ok_or_else(|| {
             Error::new(ErrorKind::InvalidConfig, "an invocation handler is required: call Builder::invocation")
@@ -145,15 +178,40 @@ impl Builder {
             ));
         }
         let tasks = AsyncTasks::new();
+        let state = AppState {
+            handler,
+            ping: ping::PingState::new(self.ping, tasks.clone()),
+            tasks,
+            stream_heartbeat: self.stream_heartbeat,
+        };
+        let (body_limit, routes) = (self.body_limit, self.routes);
+        let has_routes = !routes.is_empty();
+        // axum panics when two routes have the same path and method, and when two
+        // merged routers both have a fallback.
+        let router = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let sdk = Router::new()
+                .route("/invocations", post(invocations::invocations))
+                .layer(DefaultBodyLimit::max(body_limit))
+                .route("/ping", get(ping))
+                .with_state(state.clone());
+            match routes.into_iter().reduce(Router::merge) {
+                Some(routes) => {
+                    sdk.merge(routes.layer(middleware::from_fn_with_state(state.clone(), extract::route_context)))
+                }
+                None => sdk,
+            }
+        }))
+        .map_err(|panic| {
+            let reason = panic.downcast_ref::<String>().map_or("routes overlap", String::as_str);
+            Error::new(ErrorKind::InvalidConfig, format!("the routes cannot be combined: {reason}"))
+        })?;
         Ok(BedrockAgentCoreApp {
-            state: AppState {
-                handler,
-                ping: ping::PingState::new(self.ping, tasks.clone()),
-                tasks,
-                stream_heartbeat: self.stream_heartbeat,
-            },
+            state,
+            router,
+            has_routes,
             bind: self.bind,
-            body_limit: self.body_limit,
+            body_limit,
+            shutdown_grace: self.shutdown_grace,
         })
     }
 }
@@ -173,8 +231,11 @@ impl fmt::Debug for Builder {
 /// See the [module documentation](self) for the request handling rules.
 pub struct BedrockAgentCoreApp {
     state: AppState,
+    router: Router,
+    has_routes: bool,
     bind: Option<SocketAddr>,
     body_limit: usize,
+    shutdown_grace: Duration,
 }
 
 impl BedrockAgentCoreApp {
@@ -186,25 +247,46 @@ impl BedrockAgentCoreApp {
             bind: None,
             body_limit: DEFAULT_BODY_LIMIT,
             stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
+            shutdown_grace: Duration::from_secs(30),
+            routes: Vec::new(),
         }
     }
 
     /// Binds the configured address and serves until the process receives SIGTERM or
-    /// Ctrl-C. In-flight requests finish before this method returns.
+    /// Ctrl-C.
+    ///
+    /// # Shutdown
+    ///
+    /// On the signal the server stops accepting connections. Requests in flight,
+    /// streams and tracked background tasks ([`crate::tasks`]) then get the grace
+    /// period to finish ([`Builder::shutdown_grace`], 30 seconds by default). The grace
+    /// period starts at the signal, not at startup.
+    ///
+    /// When everything finishes in time, this method returns `Ok`. Otherwise, at the
+    /// end of the grace period the server ends every connection that is still open.
+    /// That drops the handlers that are still running and the response bodies that
+    /// are still being sent, on all routes, and closes connections that are stuck
+    /// in a read or a write. This method then returns
+    /// [`ErrorKind::ShutdownTimeout`]. No task of the server is left running.
+    ///
+    /// The server cannot stop work that it does not own: tasks that your code
+    /// spawned, including tracked background tasks, and blocking work that has
+    /// started. Such work continues until it ends or the process exits.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::Bind`] when the address cannot be bound. Returns
     /// [`ErrorKind::Serve`] when the signal handlers cannot be installed or the server
-    /// stops with an I/O error.
+    /// stops with an I/O error. Returns [`ErrorKind::ShutdownTimeout`] as described
+    /// above.
     pub async fn run(self) -> Result<(), Error> {
-        let shutdown = serve::os_shutdown_signal()?;
+        let signal = serve::os_shutdown_signal()?;
         let listener = serve::bind(self.bind.unwrap_or_else(serve::default_bind_addr)).await?;
-        serve::serve(listener, self.router(), shutdown).await
+        self.serve_until(listener, signal).await
     }
 
     /// Serves on a listener that the caller has bound, until the process receives
-    /// SIGTERM or Ctrl-C. In-flight requests finish before this method returns.
+    /// SIGTERM or Ctrl-C. Shutdown works as described for [`run`](Self::run).
     ///
     /// Use it to listen on an ephemeral port: bind port 0 and read the address from
     /// the listener before calling this method.
@@ -212,40 +294,79 @@ impl BedrockAgentCoreApp {
     /// # Errors
     ///
     /// Returns [`ErrorKind::Serve`] when the signal handlers cannot be installed or
-    /// the server stops with an I/O error.
+    /// the server stops with an I/O error, and [`ErrorKind::ShutdownTimeout`] as
+    /// described for [`run`](Self::run).
     pub async fn serve(self, listener: tokio::net::TcpListener) -> Result<(), Error> {
-        let shutdown = serve::os_shutdown_signal()?;
-        serve::serve(listener, self.router(), shutdown).await
+        let signal = serve::os_shutdown_signal()?;
+        self.serve_until(listener, signal).await
     }
 
     /// Serves on a listener that the caller has bound, until `shutdown` completes.
-    /// The server then stops accepting connections, and in-flight requests finish
-    /// before this method returns. It installs no signal handlers.
+    /// Shutdown then works as described for [`run`](Self::run). This method installs
+    /// no signal handlers.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Serve`] when the server stops with an I/O error.
+    /// Returns [`ErrorKind::Serve`] when the server stops with an I/O error, and
+    /// [`ErrorKind::ShutdownTimeout`] as described for [`run`](Self::run).
     pub async fn serve_with_shutdown(
         self,
         listener: tokio::net::TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Error> {
-        serve::serve(listener, self.router(), shutdown).await
+        self.serve_until(listener, shutdown).await
+    }
+
+    async fn serve_until(
+        self,
+        listener: tokio::net::TcpListener,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Error> {
+        let router = self.standalone_router();
+        let shutdown = serve::Shutdown { grace: self.shutdown_grace, tasks: self.state.tasks };
+        serve::serve(listener, router, signal, shutdown).await
+    }
+
+    /// The router that the app serves by itself. An app without routes of the
+    /// customer answers unknown paths with the JSON 404.
+    fn standalone_router(&self) -> Router {
+        if self.has_routes { self.router.clone() } else { self.router.clone().fallback(invocations::not_found) }
+    }
+
+    /// The routes of the app as an axum router: `POST /invocations`, `GET /ping` and
+    /// the routes given to [`Builder::routes`]. Use it to mount the app in a server
+    /// that you run yourself, for example with `Router::merge`, or to wrap it in
+    /// middleware with `Router::layer`. A layer that you add wraps the app's routes,
+    /// so it sees each request before the app does.
+    ///
+    /// # Fallback
+    ///
+    /// The JSON `404` that the app sends for unknown paths when it serves itself is
+    /// not part of this router. A fallback that you gave through
+    /// [`Builder::routes`] is part of it.
+    ///
+    /// axum cannot merge two routers that both have a fallback: `Router::merge`
+    /// panics. So combine the routers in one of these ways:
+    ///
+    /// - Give the app no fallback, and set one on the router that you merge it into.
+    /// - Give the app the fallback through [`Builder::routes`], and merge its router
+    ///   into a router without one. The app's fallback then answers every unknown
+    ///   path of the combined router.
+    ///
+    /// # Serving
+    ///
+    /// Shutdown and the listen address are yours to handle when you serve this
+    /// router yourself: the settings [`Builder::bind`] and
+    /// [`Builder::shutdown_grace`] apply only to [`run`](Self::run) and the `serve`
+    /// methods.
+    pub fn router(&self) -> Router {
+        self.router.clone()
     }
 
     /// The registry of background work of this app. Every invocation's
     /// [`RequestContext::tasks`](crate::RequestContext::tasks) returns the same registry.
     pub fn tasks(&self) -> &AsyncTasks {
         &self.state.tasks
-    }
-
-    fn router(&self) -> Router {
-        Router::new()
-            .route("/invocations", post(invocations::invocations))
-            .layer(DefaultBodyLimit::max(self.body_limit))
-            .route("/ping", get(ping))
-            .fallback(invocations::not_found)
-            .with_state(self.state.clone())
     }
 }
 
@@ -254,6 +375,7 @@ impl fmt::Debug for BedrockAgentCoreApp {
         f.debug_struct("BedrockAgentCoreApp")
             .field("bind", &self.bind)
             .field("body_limit", &self.body_limit)
+            .field("shutdown_grace", &self.shutdown_grace)
             .finish_non_exhaustive()
     }
 }

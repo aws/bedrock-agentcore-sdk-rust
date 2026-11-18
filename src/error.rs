@@ -13,6 +13,9 @@ pub enum ErrorKind {
     Serve,
     /// The builder configuration is incomplete or invalid.
     InvalidConfig,
+    /// The server received its shutdown signal, and requests or tracked background
+    /// tasks were still running when the grace period ended.
+    ShutdownTimeout,
 }
 
 /// Error returned by this crate.

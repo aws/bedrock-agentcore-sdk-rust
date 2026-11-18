@@ -9,9 +9,10 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Json, Router,
     body::{Body, Bytes},
     http::{HeaderMap, Request, StatusCode, header::CONTENT_TYPE},
+    routing::get,
 };
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
@@ -38,7 +39,7 @@ struct App(Router, AsyncTasks);
 impl App {
     fn new(builder: Builder) -> Self {
         let app = builder.build().unwrap();
-        Self(app.router(), app.tasks().clone())
+        Self(app.standalone_router(), app.tasks().clone())
     }
 
     async fn send(
@@ -857,11 +858,181 @@ async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
     assert_eq!(status().await, "Healthy");
 }
 
+#[derive(Clone)]
+struct Settings {
+    name: &'static str,
+}
+
+/// A route of the customer with its own state. It reports the context from both sources.
+async fn whoami(axum::extract::State(settings): axum::extract::State<Settings>, ctx: RequestContext) -> Json<Value> {
+    let guard = ctx.tasks().track("custom route");
+    let ambient = context::current().map(|ambient| ambient.session_id().to_owned());
+    let reply = json!({
+        "name": settings.name,
+        "session_id": ctx.session_id(),
+        "ambient_session_id": ambient,
+        "token": ctx.workload_access_token().map(|token| token.expose()),
+        "tasks_of_the_app": ctx.tasks().active_count(),
+    });
+    drop(guard);
+    Json(reply)
+}
+
+fn custom_routes() -> Router {
+    Router::new()
+        .route("/whoami", get(whoami))
+        .route("/plain", get(|| async { "no context needed" }))
+        .with_state(Settings { name: "custom" })
+}
+
+#[tokio::test]
+async fn customer_routes_get_the_request_context_and_the_task_registry_of_the_app() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).routes(custom_routes()));
+    let _held = app.1.track("held by the test");
+
+    let headers = [(SESSION, "custom-session"), (WAT, "token-1")];
+    let (status, _, body) = app.fetch("GET", "/whoami", &headers, Body::empty()).await;
+    let expected = json!({
+        "name": "custom", "session_id": "custom-session", "ambient_session_id": "custom-session",
+        "token": "token-1", "tasks_of_the_app": 2,
+    });
+    assert_eq!((status, serde_json::from_slice::<Value>(&body).unwrap()), (200, expected));
+
+    // The context comes from headers only. A route that takes it needs the session header.
+    let (status, _, body) = app.fetch("GET", "/whoami", &[], Body::empty()).await;
+    let missing =
+        json!({ "error": "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header." });
+    assert_eq!((status, serde_json::from_slice::<Value>(&body).unwrap()), (400, missing));
+    // A route that does not take the context has no such requirement.
+    assert_eq!(app.fetch("GET", "/plain", &[], Body::empty()).await.2, "no context needed");
+
+    // The routes of the SDK work next to them.
+    assert_eq!(app.invoke(&[(SESSION, "s")], r#"{"n":1}"#).await.1["echo"], json!({ "n": 1 }));
+    assert_eq!(app.ping().await["status"], "HealthyBusy");
+}
+
+#[tokio::test]
+async fn streaming_body_of_a_customer_route_sees_the_request_context() {
+    let seen_on_drop = Arc::new(std::sync::Mutex::new(None));
+    let probe = seen_on_drop.clone();
+    let stream = get(move || {
+        let body = Body::new(ContextProbe { frames: 2, seen_on_drop: probe.clone() });
+        async move { axum::http::Response::new(body) }
+    });
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).routes(Router::new().route("/stream", stream)));
+
+    let (status, _, body) = app.fetch("GET", "/stream", &[(SESSION, "route-session")], Body::empty()).await;
+    assert_eq!((status, &*body), (200, &b"[route-session][route-session]"[..]));
+    assert_eq!(seen_on_drop.lock().unwrap().as_deref(), Some("route-session"));
+    // Without the session header there is no context to keep.
+    let (_, _, body) = app.fetch("GET", "/stream", &[], Body::empty()).await;
+    assert_eq!(&*body, b"[no context][no context]");
+}
+
+#[tokio::test]
+async fn request_context_outside_the_app_routes_is_a_500_with_guidance() {
+    // The route is added to the router after the app was built, not through the builder.
+    let app = BedrockAgentCoreApp::builder().invocation(echo).build().unwrap();
+    let router = app.router().route("/late", get(|ctx: RequestContext| async move { ctx.session_id().to_owned() }));
+    let request = Request::builder().uri("/late").header(SESSION, "s").body(Body::empty()).unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let error = json!({ "error": "RequestContext is available only on routes added with Builder::routes" });
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), error);
+}
+
+/// The app is mounted in a server of the customer, which has its own state, fallback
+/// and middleware.
+#[tokio::test]
+async fn router_mounts_in_a_customer_server_under_its_middleware_and_fallback() {
+    let app = BedrockAgentCoreApp::builder().invocation(echo).routes(custom_routes()).build().unwrap();
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = order.clone();
+    let outer = axum::middleware::from_fn(move |request: Request<Body>, next: axum::middleware::Next| {
+        let seen = seen.clone();
+        async move {
+            // The customer's layer runs before the app: no context exists yet.
+            seen.lock().unwrap().push(format!("{} {}", request.uri().path(), ambient_session()));
+            let mut response = next.run(request).await;
+            response.headers_mut().insert("x-outer", "1".parse().unwrap());
+            response
+        }
+    });
+    let server = Router::new()
+        .route(
+            "/home",
+            get(|axum::extract::State(greeting): axum::extract::State<&'static str>| async move { greeting }),
+        )
+        .with_state("welcome")
+        .merge(app.router())
+        .fallback(|| async { (StatusCode::NOT_FOUND, "customer fallback") })
+        .layer(outer);
+    let server = App(server, app.tasks().clone());
+
+    // (method, path, status, body)
+    let cases = [
+        ("GET", "/home", 200, "welcome"),
+        ("GET", "/plain", 200, "no context needed"),
+        ("GET", "/unknown", 404, "customer fallback"),
+        ("POST", "/ping", 405, ""),
+    ];
+    for (method, path, status, body) in cases {
+        let (actual, headers, bytes) = server.fetch(method, path, &[(SESSION, "s")], Body::empty()).await;
+        assert_eq!(
+            (actual, &*bytes, headers.get("x-outer").is_some()),
+            (status, body.as_bytes(), true),
+            "{method} {path}"
+        );
+    }
+    assert_eq!(server.invoke(&[(SESSION, "s")], r#"{"n":1}"#).await.1["session_id"], "s");
+    assert_eq!(server.ping().await["status"], "Healthy");
+    let expected =
+        ["/home", "/plain", "/unknown", "/ping", "/invocations", "/ping"].map(|path| format!("{path} no context"));
+    assert_eq!(*order.lock().unwrap(), expected);
+}
+
+/// A fallback given through `Builder::routes` replaces the JSON 404 and stays in the
+/// exported router, where it also answers for a fallback-free router it is merged into.
+#[tokio::test]
+async fn fallback_of_the_customer_routes_is_kept_when_serving_and_when_exported() {
+    let builder = || {
+        let routes = custom_routes().fallback(|| async { (StatusCode::NOT_FOUND, "customer fallback") });
+        BedrockAgentCoreApp::builder().invocation(echo).routes(routes)
+    };
+    let standalone = App::new(builder());
+    let app = builder().build().unwrap();
+    let home = Router::new().route("/home", get(|| async { "home" }));
+    let mounted = App(home.merge(app.router()), app.tasks().clone());
+
+    for server in [&standalone, &mounted] {
+        let (status, _, body) = server.fetch("GET", "/unknown", &[], Body::empty()).await;
+        assert_eq!((status, &*body), (404, &b"customer fallback"[..]));
+        assert_eq!(server.ping().await["status"], "Healthy");
+    }
+    assert_eq!(&*mounted.fetch("GET", "/home", &[], Body::empty()).await.2, b"home");
+
+    // Without a fallback of the customer, the exported router has none: the JSON 404
+    // of the SDK is added only when the app serves itself.
+    let plain = BedrockAgentCoreApp::builder().invocation(echo).build().unwrap();
+    let exported = App(plain.router(), plain.tasks().clone());
+    let (status, _, body) = exported.fetch("GET", "/unknown", &[], Body::empty()).await;
+    assert_eq!((status, &*body), (404, &b""[..]));
+}
+
 #[test]
 fn build_rejects_incomplete_or_invalid_configuration() {
     let no_handler = BedrockAgentCoreApp::builder();
     let zero_heartbeat = BedrockAgentCoreApp::builder().invocation(echo).stream_heartbeat(Duration::ZERO);
-    for builder in [no_handler, zero_heartbeat] {
+    // A route of the customer with the path and method of a route of the SDK.
+    let duplicate = Router::new().route("/ping", get(|| async { "mine" }));
+    let duplicate_route = BedrockAgentCoreApp::builder().invocation(echo).routes(duplicate);
+    // Two routers that are valid alone and cannot be combined.
+    let twice = || Router::new().route("/twice", get(|| async { "mine" }));
+    let overlapping_calls = BedrockAgentCoreApp::builder().invocation(echo).routes(twice()).routes(twice());
+    let fallback = || Router::new().fallback(|| async { "mine" });
+    let two_fallbacks = BedrockAgentCoreApp::builder().invocation(echo).routes(fallback()).routes(fallback());
+    for builder in [no_handler, zero_heartbeat, duplicate_route, overlapping_calls, two_fallbacks] {
         let description = format!("{builder:?}");
         assert_eq!(builder.build().unwrap_err().kind(), ErrorKind::InvalidConfig, "{description}");
     }

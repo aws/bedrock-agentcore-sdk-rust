@@ -26,12 +26,13 @@ pub(crate) struct ScopedBody {
     // `None` for a rejection that was sent before the context existed.
     ctx: Option<RequestContext>,
     span: Span,
-    status: StatusCode,
-    started: Instant,
+    // `None` for a route of the customer, whose outcome the server does not log.
+    outcome: Option<(StatusCode, Instant)>,
     logged: bool,
 }
 
 impl ScopedBody {
+    /// The body of an invocation response.
     pub(crate) fn wrap(
         inner: Body,
         ctx: Option<RequestContext>,
@@ -39,10 +40,16 @@ impl ScopedBody {
         status: StatusCode,
         started: Instant,
     ) -> Body {
-        let mut body = Self { inner: Some(inner), ctx, span, status, started, logged: false };
+        let mut body = Self { inner: Some(inner), ctx, span, outcome: Some((status, started)), logged: false };
         // The server does not poll a body that is already at its end.
         body.log_if_ended();
         Body::new(body)
+    }
+
+    /// The body of a response of a customer route. It keeps the context in place
+    /// and logs nothing.
+    pub(crate) fn wrap_route(inner: Body, ctx: RequestContext) -> Body {
+        Body::new(Self { inner: Some(inner), ctx: Some(ctx), span: Span::current(), outcome: None, logged: true })
     }
 
     fn scoped<R>(ctx: &Option<RequestContext>, span: &Span, f: impl FnOnce() -> R) -> R {
@@ -62,13 +69,14 @@ impl ScopedBody {
         if std::mem::replace(&mut self.logged, true) {
             return;
         }
-        let (status, seconds) = (self.status.as_u16(), self.started.elapsed().as_secs_f64());
+        let Some((status, started)) = self.outcome else { return };
+        let (code, seconds) = (status.as_u16(), started.elapsed().as_secs_f64());
         self.span.in_scope(|| match outcome {
-            Outcome::Failed => tracing::error!(status, seconds, "invocation response body failed"),
-            Outcome::Dropped => tracing::warn!(status, seconds, "invocation response dropped before its end"),
-            Outcome::Sent if self.status.is_server_error() => tracing::error!(status, seconds, "invocation failed"),
-            Outcome::Sent if self.status.is_client_error() => tracing::warn!(status, seconds, "invocation rejected"),
-            Outcome::Sent => tracing::info!(status, seconds, "invocation completed"),
+            Outcome::Failed => tracing::error!(status = code, seconds, "invocation response body failed"),
+            Outcome::Dropped => tracing::warn!(status = code, seconds, "invocation response dropped before its end"),
+            Outcome::Sent if status.is_server_error() => tracing::error!(status = code, seconds, "invocation failed"),
+            Outcome::Sent if status.is_client_error() => tracing::warn!(status = code, seconds, "invocation rejected"),
+            Outcome::Sent => tracing::info!(status = code, seconds, "invocation completed"),
         });
     }
 }
@@ -76,7 +84,7 @@ impl ScopedBody {
 enum Outcome {
     Sent,
     Failed,
-    /// The client disconnected, or the server shut the connection down.
+    /// The client disconnected, or the server ended the connection at the shutdown deadline.
     Dropped,
 }
 

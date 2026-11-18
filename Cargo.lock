@@ -65,6 +65,8 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
  "tokio",

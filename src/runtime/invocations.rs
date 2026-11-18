@@ -86,7 +86,8 @@ async fn respond(
     tracing::Span::current().record("session_id", session_id.as_str());
 
     let ctx = headers::context(headers, session_id, request_id, state.tasks.clone());
-    let response = match context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await {
+    let result = context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await;
+    let response = match result {
         Ok(response) => {
             // Several Accept fields mean the same as one field with a comma-separated list.
             let accept: Vec<&str> = headers.get_all(ACCEPT).iter().filter_map(|value| value.to_str().ok()).collect();
