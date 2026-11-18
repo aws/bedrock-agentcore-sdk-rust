@@ -20,6 +20,7 @@
 //! 5. Call the handler. An `Err` gets `500 {"error": <Display text of the error>}`.
 
 mod handler;
+mod headers;
 mod invocations;
 mod response;
 mod serve;

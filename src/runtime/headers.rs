@@ -1,0 +1,52 @@
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
+
+use crate::{
+    RequestContext,
+    context::{RequestContextBuilder, WorkloadAccessToken},
+};
+
+const SESSION_ID: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
+const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
+const WORKLOAD_ACCESS_TOKEN: &str = "x-amz-bedrock-agentcore-identity-wat";
+const LEGACY_WORKLOAD_ACCESS_TOKEN: &str = "workloadaccesstoken";
+const OAUTH2_CALLBACK_URL: &str = "oauth2callbackurl";
+const CUSTOM_PREFIX: &str = "x-amzn-bedrock-agentcore-runtime-custom-";
+
+/// The first value of a header, when it is not empty and is visible ASCII text.
+fn text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|value| value.to_str().ok()).filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+pub(crate) fn request_id(headers: &HeaderMap) -> String {
+    text(headers, REQUEST_ID).unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+pub(crate) fn session_id(headers: &HeaderMap) -> Option<String> {
+    text(headers, SESSION_ID)
+}
+
+fn is_forwarded(name: &HeaderName) -> bool {
+    // `HeaderName` is always lowercase.
+    name == AUTHORIZATION || name == WORKLOAD_ACCESS_TOKEN || name.as_str().starts_with(CUSTOM_PREFIX)
+}
+
+pub(crate) fn context(headers: &HeaderMap, session_id: String, request_id: String) -> RequestContext {
+    let mut builder: RequestContextBuilder = RequestContext::builder(session_id).request_id(request_id);
+    if let Some(token) = text(headers, WORKLOAD_ACCESS_TOKEN).or_else(|| text(headers, LEGACY_WORKLOAD_ACCESS_TOKEN)) {
+        builder = builder.workload_access_token(WorkloadAccessToken::new(token));
+    }
+    if let Some(url) = text(headers, OAUTH2_CALLBACK_URL) {
+        builder = builder.oauth2_callback_url(url);
+    }
+    for name in headers.keys().filter(|name| is_forwarded(name)) {
+        // Empty values are dropped. Repeated values become one value, as in the TypeScript SDK.
+        let values: Vec<&[u8]> =
+            headers.get_all(name).iter().map(HeaderValue::as_bytes).filter(|v| !v.is_empty()).collect();
+        if let Ok(value) = HeaderValue::from_bytes(&values.join(&b", "[..]))
+            && !values.is_empty()
+        {
+            builder = builder.header(name.clone(), value);
+        }
+    }
+    builder.build()
+}
