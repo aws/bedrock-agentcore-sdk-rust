@@ -4,7 +4,8 @@
 //! [Runtime HTTP contract](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-http-protocol-contract.html):
 //!
 //! - `POST /invocations` parses the JSON body and calls the invocation handler.
-//! - `GET /ping` reports health.
+//! - `GET /ping` reports health: `Healthy`, or `HealthyBusy` while background work
+//!   is tracked. See [`crate::tasks`] and [`Builder::ping`].
 //!
 //! # Invocation requests
 //!
@@ -31,16 +32,13 @@ mod body;
 mod handler;
 mod headers;
 mod invocations;
+mod ping;
 mod response;
 mod serve;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    fmt,
-    net::SocketAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
@@ -51,16 +49,18 @@ use serde_json::{Value, json};
 
 pub use self::{
     handler::InvocationHandler,
+    ping::PingStatus,
     response::{IntoInvocationResponse, Response},
 };
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, tasks::AsyncTasks};
 
 const DEFAULT_BODY_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
     handler: handler::Erased,
-    healthy_since: u64,
+    ping: ping::PingState,
+    tasks: AsyncTasks,
     stream_heartbeat: Duration,
 }
 
@@ -68,6 +68,7 @@ struct AppState {
 #[must_use]
 pub struct Builder {
     handler: Option<handler::Erased>,
+    ping: Option<ping::PingHandler>,
     bind: Option<SocketAddr>,
     body_limit: usize,
     stream_heartbeat: Duration,
@@ -82,6 +83,22 @@ impl Builder {
         H: InvocationHandler<M>,
     {
         self.handler = Some(handler.erase());
+        self
+    }
+
+    /// Sets a function that decides the status of `GET /ping`.
+    ///
+    /// Without it the status is automatic: `HealthyBusy` while the app's
+    /// [`AsyncTasks`] registry has an active task, otherwise `Healthy`. With it, the
+    /// function's result is used and the registry is not consulted.
+    ///
+    /// The function runs for every ping, so it must return at once and must not
+    /// block. If it panics, the server logs a warning and uses the automatic status.
+    pub fn ping<F>(mut self, handler: F) -> Self
+    where
+        F: Fn() -> PingStatus + Send + Sync + 'static,
+    {
+        self.ping = Some(std::sync::Arc::new(handler));
         self
     }
 
@@ -127,9 +144,14 @@ impl Builder {
                 "the stream heartbeat interval must be greater than zero",
             ));
         }
-        let healthy_since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+        let tasks = AsyncTasks::new();
         Ok(BedrockAgentCoreApp {
-            state: AppState { handler, healthy_since, stream_heartbeat: self.stream_heartbeat },
+            state: AppState {
+                handler,
+                ping: ping::PingState::new(self.ping, tasks.clone()),
+                tasks,
+                stream_heartbeat: self.stream_heartbeat,
+            },
             bind: self.bind,
             body_limit: self.body_limit,
         })
@@ -160,6 +182,7 @@ impl BedrockAgentCoreApp {
     pub fn builder() -> Builder {
         Builder {
             handler: None,
+            ping: None,
             bind: None,
             body_limit: DEFAULT_BODY_LIMIT,
             stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
@@ -210,6 +233,12 @@ impl BedrockAgentCoreApp {
         serve::serve(listener, self.router(), shutdown).await
     }
 
+    /// The registry of background work of this app. Every invocation's
+    /// [`RequestContext::tasks`](crate::RequestContext::tasks) returns the same registry.
+    pub fn tasks(&self) -> &AsyncTasks {
+        &self.state.tasks
+    }
+
     fn router(&self) -> Router {
         Router::new()
             .route("/invocations", post(invocations::invocations))
@@ -230,5 +259,6 @@ impl fmt::Debug for BedrockAgentCoreApp {
 }
 
 async fn ping(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "status": "Healthy", "time_of_last_update": state.healthy_since }))
+    let (status, changed) = state.ping.current();
+    Json(json!({ "status": status.as_str(), "time_of_last_update": changed }))
 }

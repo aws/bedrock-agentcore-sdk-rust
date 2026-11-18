@@ -39,7 +39,7 @@ uuid = { version = "1", features = ["v4"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid = "1"
@@ -50,6 +50,10 @@ required-features = ["runtime"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "background"
+required-features = ["runtime"]
 
 [[example]]
 name = "streaming"

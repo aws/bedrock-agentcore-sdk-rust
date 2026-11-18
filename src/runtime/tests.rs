@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Barrier, mpsc};
 use tower::ServiceExt;
 
-use super::{BedrockAgentCoreApp, Builder, Response};
-use crate::{ErrorKind, RequestContext, context};
+use super::{BedrockAgentCoreApp, Builder, PingStatus, Response};
+use crate::{ErrorKind, RequestContext, context, tasks::AsyncTasks};
 
 const SESSION: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
 const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
@@ -33,11 +33,12 @@ const MISSING_SESSION: &str =
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The routes of a built app. Requests go straight to the router.
-struct App(Router);
+struct App(Router, AsyncTasks);
 
 impl App {
     fn new(builder: Builder) -> Self {
-        Self(builder.build().unwrap().router())
+        let app = builder.build().unwrap();
+        Self(app.router(), app.tasks().clone())
     }
 
     async fn send(
@@ -761,19 +762,99 @@ async fn serialization_failure_is_a_json_500_and_the_server_keeps_working() {
 }
 
 #[tokio::test]
-async fn idle_ping_is_healthy_with_a_stable_timestamp() {
+async fn ping_time_changes_only_when_the_status_changes() {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let before = now();
     let app = App::new(BedrockAgentCoreApp::builder().invocation(echo));
-    let first = app.ping().await;
-    assert_eq!(first["status"], "Healthy");
-    let time = first["time_of_last_update"].as_u64().unwrap();
-    assert!((before..=now()).contains(&time), "{time} is not Unix seconds near {before}");
+    let time = |ping: &Value| ping["time_of_last_update"].as_u64().unwrap();
 
-    // The clock must move to a new second to show that the timestamp does not follow it.
+    let idle = app.ping().await;
+    assert_eq!(idle["status"], "Healthy");
+    assert!((before..=now()).contains(&time(&idle)), "{idle} is not Unix seconds near {before}");
+
+    // The clock must move to a new second to show which pings change the time.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     app.invoke(&[(SESSION, "s")], "{}").await;
-    assert_eq!(app.ping().await, first);
+    assert_eq!(app.ping().await, idle, "an invocation and a later ping do not change an idle status");
+
+    let first = app.1.track("first");
+    let second = app.1.track("second");
+    let busy = app.ping().await;
+    assert_eq!(busy["status"], "HealthyBusy");
+    assert!(time(&busy) > time(&idle), "the change to busy did not update the time: {busy}");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    drop(first);
+    assert_eq!(app.ping().await, busy, "one of two tasks is still active");
+
+    drop(second);
+    let idle_again = app.ping().await;
+    assert_eq!(idle_again["status"], "Healthy");
+    assert!(time(&idle_again) > time(&busy), "the change to idle did not update the time: {idle_again}");
+    assert_eq!(app.ping().await, idle_again);
+}
+
+/// The handler returns at once. Its work continues and keeps the app busy.
+#[tokio::test]
+async fn work_tracked_through_the_context_keeps_the_app_busy_after_the_reply() {
+    let (finish, finished) = tokio::sync::watch::channel(false);
+    let handler = move |_payload: Value, ctx: RequestContext| {
+        let mut finished = finished.clone();
+        async move {
+            let guard = ctx.tasks().track("background job");
+            let job = tokio::spawn(context::scope(ctx.clone(), async move {
+                let _guard = guard;
+                let _ = finished.wait_for(|finished| *finished).await;
+            }));
+            Ok::<_, BoxError>(json!({ "started": ctx.tasks().info().running()[0].name(), "done": job.is_finished() }))
+        }
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+
+    let reply = app.invoke(&[(SESSION, "s")], "{}").await;
+    assert_eq!(reply, (StatusCode::OK, json!({ "started": "background job", "done": false })));
+    assert_eq!(app.ping().await["status"], "HealthyBusy");
+    assert_eq!(app.1.active_count(), 1);
+
+    finish.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app.1.active_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the job did not finish");
+    assert_eq!(app.ping().await["status"], "Healthy");
+}
+
+#[tokio::test]
+async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
+    const BUSY: u8 = 1;
+    const PANIC: u8 = 2;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let read = mode.clone();
+    let custom = move || match read.load(Ordering::SeqCst) {
+        BUSY => PingStatus::HealthyBusy,
+        PANIC => panic!("the custom ping handler failed"),
+        _ => PingStatus::Healthy,
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).ping(custom));
+    let status = || async { app.ping().await["status"].as_str().unwrap().to_owned() };
+
+    // The custom result is used whatever the task registry holds.
+    let guard = app.1.track("ignored by the custom handler");
+    assert_eq!(status().await, "Healthy");
+    mode.store(BUSY, Ordering::SeqCst);
+    drop(guard);
+    let busy = app.ping().await;
+    assert_eq!(busy["status"], "HealthyBusy");
+
+    // A failing handler falls back to the task registry, with the same time rule.
+    mode.store(PANIC, Ordering::SeqCst);
+    let guard = app.1.track("seen by the fallback");
+    assert_eq!(app.ping().await, busy, "the fallback status is busy too, so the time stays");
+    drop(guard);
+    assert_eq!(status().await, "Healthy");
 }
 
 #[test]
