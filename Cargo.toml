@@ -17,18 +17,19 @@ runtime = [
     "dep:axum",
     "dep:serde",
     "dep:serde_json",
-    "dep:tokio",
+    "tokio/net",
+    "tokio/signal",
     "dep:tracing",
-    "dep:uuid",
 ]
 
 [dependencies]
+http = "1"
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "json"], optional = true }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
-tokio = { version = "1.48", features = ["net", "signal"], optional = true }
+tokio = { version = "1.48", default-features = false, features = ["rt"] }
 tracing = { version = "0.1", optional = true }
-uuid = { version = "1", features = ["v4"], optional = true }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

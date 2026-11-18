@@ -23,7 +23,8 @@
 //! # Features
 //!
 //! - `runtime` (default): the HTTP server in the `runtime` module. Without it the
-//!   crate has no networking dependencies.
+//!   crate has no networking dependencies. The [`context`] module is always
+//!   available.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
@@ -35,3 +36,7 @@ pub mod runtime;
 
 pub use context::RequestContext;
 pub use error::{Error, ErrorKind};
+/// The `http` crate, whose header types appear in [`RequestContext`]. With this
+/// re-export a caller can write `bedrock_agentcore::http::HeaderValue` without a
+/// dependency on `http` of its own.
+pub use http;

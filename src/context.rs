@@ -1,11 +1,86 @@
 //! Per-invocation request context.
+//!
+//! The runtime server creates one [`RequestContext`] for each invocation and passes it
+//! to the handler. The same value is also available without passing it along: call
+//! [`current`] anywhere inside the handler's future.
+//!
+//! # Work that outlives the handler
+//!
+//! The ambient context belongs to the handler's future. A task started with
+//! `tokio::spawn` does not inherit it. Move a clone into the task with [`scope`]:
+//!
+//! ```
+//! # use bedrock_agentcore::{RequestContext, context};
+//! # async fn handler(ctx: RequestContext) {
+//! tokio::spawn(context::scope(ctx.clone(), async {
+//!     assert!(context::current().is_some());
+//! }));
+//! # }
+//! ```
+//!
+//! # Reading credentials
+//!
+//! Read the workload access token from the context each time an operation needs it.
+//! Do not store it in a client or in application state that other requests share. A
+//! stored token would be sent on behalf of a later request, which may belong to
+//! another user or carry no token at all.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, future::Future, sync::Arc};
+
+use http::{HeaderMap, HeaderName, HeaderValue};
+
+tokio::task_local! {
+    static CURRENT: RequestContext;
+}
+
+/// Runs `future` with `ctx` as the ambient context returned by [`current`].
+///
+/// Scopes nest. When `future` completes, the previous ambient context is back in place.
+///
+/// The context is also in place when `future` is dropped, even if it was never
+/// polled, for example in a spawned task that is aborted before it starts.
+pub fn scope<F: Future>(ctx: RequestContext, future: F) -> impl Future<Output = F::Output> {
+    // Not an `async fn`: the scoped future must exist from this call on, so that
+    // dropping it before its first poll still drops `future` inside the context.
+    CURRENT.scope(ctx, future)
+}
+
+/// The context of the invocation that the calling code runs in.
+///
+/// Returns `None` outside an invocation, for example at startup or in a spawned task
+/// that was not wrapped in [`scope`].
+pub fn current() -> Option<RequestContext> {
+    CURRENT.try_with(Clone::clone).ok()
+}
+
+/// A workload access token of AgentCore Identity.
+///
+/// Its `Debug` output never contains the token. Read the value with [`expose`](Self::expose).
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkloadAccessToken(String);
+
+impl WorkloadAccessToken {
+    /// Wraps a token value.
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    /// The token value. Keep it out of logs.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for WorkloadAccessToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("*** Sensitive Data Redacted ***")
+    }
+}
 
 /// Metadata of one invocation.
 ///
-/// The value is immutable and cheap to clone. Move a clone into any work that
-/// continues after the handler returns.
+/// The value is immutable and cheap to clone. Its `Debug` output contains header names
+/// but no header values and no token.
 #[derive(Clone)]
 pub struct RequestContext {
     inner: Arc<Inner>,
@@ -14,12 +89,27 @@ pub struct RequestContext {
 struct Inner {
     session_id: String,
     request_id: String,
+    workload_access_token: Option<WorkloadAccessToken>,
+    oauth2_callback_url: Option<String>,
+    headers: HeaderMap,
 }
 
 impl RequestContext {
-    #[cfg(feature = "runtime")]
-    pub(crate) fn new(session_id: String, request_id: String) -> Self {
-        Self { inner: Arc::new(Inner { session_id, request_id }) }
+    /// Starts a context for the session `session_id`.
+    ///
+    /// The runtime server builds the context of each invocation itself. Use this
+    /// builder in tests, or to run code that reads the ambient context outside the
+    /// server.
+    pub fn builder(session_id: impl Into<String>) -> RequestContextBuilder {
+        RequestContextBuilder {
+            inner: Inner {
+                session_id: session_id.into(),
+                request_id: String::new(),
+                workload_access_token: None,
+                oauth2_callback_url: None,
+                headers: HeaderMap::new(),
+            },
+        }
     }
 
     /// The runtime session ID. It comes from the
@@ -34,6 +124,30 @@ impl RequestContext {
     pub fn request_id(&self) -> &str {
         &self.inner.request_id
     }
+
+    /// The workload access token that AgentCore Runtime sent with this invocation.
+    ///
+    /// It comes from the `X-Amz-Bedrock-AgentCore-Identity-WAT` header, or from the
+    /// `WorkloadAccessToken` header when the first one is absent.
+    pub fn workload_access_token(&self) -> Option<&WorkloadAccessToken> {
+        self.inner.workload_access_token.as_ref()
+    }
+
+    /// The OAuth2 callback URL from the `OAuth2CallbackUrl` header.
+    pub fn oauth2_callback_url(&self) -> Option<&str> {
+        self.inner.oauth2_callback_url.as_deref()
+    }
+
+    /// The request headers that an agent may forward to other services.
+    ///
+    /// The map holds only `Authorization`, headers whose name starts with
+    /// `X-Amzn-Bedrock-AgentCore-Runtime-Custom-`, and
+    /// `X-Amz-Bedrock-AgentCore-Identity-WAT`. A header that the request repeats has
+    /// one entry, with the values joined by a comma and a space. Every value is marked
+    /// sensitive, so `Debug` output of the map does not show it.
+    pub fn headers(&self) -> &HeaderMap {
+        &self.inner.headers
+    }
 }
 
 impl fmt::Debug for RequestContext {
@@ -41,6 +155,138 @@ impl fmt::Debug for RequestContext {
         f.debug_struct("RequestContext")
             .field("session_id", &self.inner.session_id)
             .field("request_id", &self.inner.request_id)
+            .field("workload_access_token", &self.inner.workload_access_token)
+            .field("oauth2_callback_url", &self.inner.oauth2_callback_url.as_ref().map(|_| "<set>"))
+            .field("headers", &self.inner.headers.keys().map(HeaderName::as_str).collect::<Vec<_>>())
             .finish()
+    }
+}
+
+/// Builds a [`RequestContext`]. Create one with [`RequestContext::builder`].
+#[must_use]
+pub struct RequestContextBuilder {
+    inner: Inner,
+}
+
+impl RequestContextBuilder {
+    /// Sets the request ID. The default is a new UUID.
+    pub fn request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.inner.request_id = request_id.into();
+        self
+    }
+
+    /// Sets the workload access token.
+    pub fn workload_access_token(mut self, token: WorkloadAccessToken) -> Self {
+        self.inner.workload_access_token = Some(token);
+        self
+    }
+
+    /// Sets the OAuth2 callback URL.
+    pub fn oauth2_callback_url(mut self, url: impl Into<String>) -> Self {
+        self.inner.oauth2_callback_url = Some(url.into());
+        self
+    }
+
+    /// Adds one entry to [`RequestContext::headers`]. The builder applies no filter.
+    ///
+    /// The value is marked sensitive, so its `Debug` output does not show it.
+    pub fn header(mut self, name: HeaderName, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
+        self.inner.headers.append(name, value);
+        self
+    }
+
+    /// Builds the context.
+    pub fn build(mut self) -> RequestContext {
+        if self.inner.request_id.is_empty() {
+            self.inner.request_id = uuid::Uuid::new_v4().to_string();
+        }
+        RequestContext { inner: Arc::new(self.inner) }
+    }
+}
+
+impl fmt::Debug for RequestContextBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestContextBuilder").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Option<String> {
+        current().map(|ctx| ctx.session_id().to_owned())
+    }
+
+    #[tokio::test]
+    async fn ambient_context_follows_scopes_and_not_unscoped_tasks() {
+        assert_eq!(session(), None, "outside any scope");
+        let outer = RequestContext::builder("outer").build();
+        let inner = RequestContext::builder("inner").build();
+
+        scope(outer.clone(), async {
+            assert_eq!(session().as_deref(), Some("outer"));
+            scope(inner, async { assert_eq!(session().as_deref(), Some("inner")) }).await;
+            assert_eq!(session().as_deref(), Some("outer"), "the outer context is back after a nested scope");
+
+            let unscoped = tokio::spawn(async { session() });
+            let scoped = tokio::spawn(scope(outer.clone(), async { session() }));
+            assert_eq!(unscoped.await.unwrap(), None, "a spawned task does not inherit the context");
+            assert_eq!(scoped.await.unwrap().as_deref(), Some("outer"));
+        })
+        .await;
+        assert_eq!(session(), None, "after the scope");
+    }
+
+    /// Records the ambient session when it is dropped.
+    struct RecordsOnDrop(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+    impl Drop for RecordsOnDrop {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap() = Some(session().unwrap_or_else(|| "no context".to_owned()));
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_future_is_dropped_within_its_context_even_when_it_was_never_polled() {
+        let ctx = RequestContext::builder("dropped").build();
+        // Dropped directly, and dropped by the runtime when its task is aborted. This
+        // runtime has one thread and the test does not yield before the abort.
+        for spawned in [false, true] {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let guard = RecordsOnDrop(seen.clone());
+            let scoped = scope(ctx.clone(), async move {
+                let _guard = guard;
+            });
+            if spawned {
+                let task = tokio::spawn(scoped);
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                drop(scoped);
+            }
+            assert_eq!(seen.lock().unwrap().as_deref(), Some("dropped"), "spawned: {spawned}");
+        }
+    }
+
+    #[test]
+    fn built_context_has_a_request_id_and_hides_secrets_in_debug_output() {
+        let ctx = RequestContext::builder("s")
+            .workload_access_token(WorkloadAccessToken::new("SECRET-TOKEN"))
+            .oauth2_callback_url("https://secret.example/callback")
+            // The header types are reachable through the crate's re-export of `http`.
+            .header(crate::http::header::AUTHORIZATION, crate::http::HeaderValue::from_static("SECRET-AUTH"))
+            .build();
+        assert_eq!(ctx.request_id().parse::<uuid::Uuid>().unwrap().get_version_num(), 4);
+        assert_eq!(ctx.workload_access_token().unwrap().expose(), "SECRET-TOKEN");
+        assert_eq!(ctx.oauth2_callback_url(), Some("https://secret.example/callback"));
+        assert_eq!(RequestContext::builder("s").request_id("given").build().request_id(), "given");
+
+        let authorization = ctx.headers().get(http::header::AUTHORIZATION).unwrap();
+        assert_eq!(authorization, "SECRET-AUTH");
+        let debug = format!("{ctx:?} {:?} {:?} {authorization:?}", ctx.workload_access_token(), ctx.headers());
+        assert!(debug.contains("authorization") && debug.contains("session_id: \"s\""), "{debug}");
+        assert!(!debug.to_lowercase().contains("secret"), "{debug}");
     }
 }

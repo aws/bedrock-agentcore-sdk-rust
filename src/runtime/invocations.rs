@@ -10,11 +10,9 @@ use axum::{
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use super::{AppState, handler::HandlerError};
-use crate::RequestContext;
+use super::{AppState, handler::HandlerError, headers};
+use crate::context;
 
-const SESSION_ID_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
-const REQUEST_ID_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
 const MISSING_SESSION: &str =
     "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header or request body.";
 
@@ -26,17 +24,13 @@ pub(crate) fn error_response(status: StatusCode, error: &str, details: Option<St
     (status, Json(body)).into_response()
 }
 
-fn nonempty_header(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get(name).and_then(|value| value.to_str().ok()).filter(|value| !value.is_empty()).map(str::to_owned)
-}
-
 pub(crate) async fn invocations(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let started = Instant::now();
-    let request_id = nonempty_header(&headers, REQUEST_ID_HEADER).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let request_id = headers::request_id(&headers);
     let span = tracing::info_span!("invocation", %request_id, session_id = tracing::field::Empty);
 
     async move {
@@ -77,13 +71,14 @@ async fn respond(
     };
     let body_session =
         || payload.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
-    let Some(session_id) = nonempty_header(headers, SESSION_ID_HEADER).or_else(body_session) else {
+    let Some(session_id) = headers::session_id(headers).or_else(body_session) else {
         return error_response(StatusCode::BAD_REQUEST, MISSING_SESSION, None);
     };
     drop(payload);
     tracing::Span::current().record("session_id", session_id.as_str());
 
-    match state.handler.call(body, RequestContext::new(session_id, request_id)).await {
+    let ctx = headers::context(headers, session_id, request_id);
+    match context::scope(ctx.clone(), state.handler.call(body, ctx)).await {
         Ok(response) => response.into_http(),
         Err(HandlerError::Decode(error)) => {
             error_response(StatusCode::BAD_REQUEST, "Invalid request body format", Some(error.to_string()))

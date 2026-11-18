@@ -5,6 +5,7 @@ test:
     cargo test --all-targets --locked
     cargo test --doc --locked
     cargo test --doc --no-default-features --locked
+    cargo test --lib --no-default-features --locked
 
 # Format, lint and documentation checks.
 check:
