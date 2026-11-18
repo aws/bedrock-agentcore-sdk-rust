@@ -23,7 +23,8 @@
 //! # Features
 //!
 //! - `runtime` (default): the HTTP server in the `runtime` module. Without it the
-//!   crate has no networking dependencies.
+//!   crate has no networking dependencies. The [`context`] module is always
+//!   available.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]

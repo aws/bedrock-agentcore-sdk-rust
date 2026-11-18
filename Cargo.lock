@@ -61,6 +61,7 @@ name = "bedrock-agentcore"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "http",
  "serde",
  "serde_json",
  "tokio",

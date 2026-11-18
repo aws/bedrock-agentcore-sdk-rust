@@ -1,6 +1,9 @@
 //! Behavior of the routes, driven in process without a socket.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Router,
@@ -9,13 +12,17 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Barrier;
 use tower::ServiceExt;
 
 use super::{BedrockAgentCoreApp, Builder, Response};
-use crate::{ErrorKind, RequestContext};
+use crate::{ErrorKind, RequestContext, context};
 
 const SESSION: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
 const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
+const WAT: &str = "x-amz-bedrock-agentcore-identity-wat";
+const LEGACY_WAT: &str = "workloadaccesstoken";
+const CUSTOM: &str = "x-amzn-bedrock-agentcore-runtime-custom-tenant";
 const MISSING_SESSION: &str =
     "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header or request body.";
 
@@ -67,6 +74,25 @@ async fn echo(payload: Value, ctx: RequestContext) -> Result<Value, BoxError> {
     Ok(json!({ "echo": payload, "session_id": ctx.session_id(), "request_id": ctx.request_id() }))
 }
 
+/// Reports the context from both sources: the handler argument and the ambient accessor.
+fn describe(ctx: &RequestContext) -> Value {
+    let headers: serde_json::Map<_, _> =
+        ctx.headers().iter().map(|(name, value)| (name.to_string(), json!(value.to_str().unwrap()))).collect();
+    json!({
+        "session_id": ctx.session_id(),
+        "request_id": ctx.request_id(),
+        "workload_access_token": ctx.workload_access_token().map(|token| token.expose()),
+        "oauth2_callback_url": ctx.oauth2_callback_url(),
+        "headers": headers,
+    })
+}
+
+async fn context_report(_payload: Value, ctx: RequestContext) -> Result<Value, BoxError> {
+    let ambient = context::current().ok_or("no ambient context in the handler")?;
+    assert_eq!(describe(&ambient), describe(&ctx));
+    Ok(describe(&ctx))
+}
+
 #[derive(Deserialize)]
 struct Prompt {
     prompt: String,
@@ -98,6 +124,8 @@ async fn session_and_request_id_reach_the_handler() {
         (Some("from-header"), both, "from-header"),
         (None, body_only, "from-body"),
         (Some(""), body_only, "from-body"),
+        // The value is used as given. The server does not trim it or check its length.
+        (None, r#"{"sessionId":" "}"#, " "),
     ];
     for (header, body, session) in cases {
         let mut headers = vec![(REQUEST_ID, "req-1")];
@@ -130,12 +158,15 @@ async fn rejections_follow_the_documented_order() {
     let over_limit = format!(r#"{{"prompt":"{}"}}"#, "a".repeat(64 - 12));
     // (headers, body, status, error, has details)
     type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, StatusCode, &'a str, bool);
-    let cases: [Case; 10] = [
+    let cases: [Case; 13] = [
         (&[], "{not json", StatusCode::BAD_REQUEST, "Invalid JSON", true),
         (&session, "", StatusCode::BAD_REQUEST, "Invalid JSON", true),
         (&[], r#"{"wrong":"shape"}"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
         (&[], r#"{"sessionId":""}"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
         (&[], r#"{"sessionId":42}"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
+        (&[], r#"{"sessionId":true}"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
+        (&[], r#"{"sessionId":null}"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
+        (&[], r#"{"sessionId":{"id":"s"}}"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
         (&[], r#"["sessionId"]"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
         (&session, r#"{"wrong":"shape"}"#, StatusCode::BAD_REQUEST, "Invalid request body format", true),
         (&session, r#"{"prompt":"fail"}"#, StatusCode::INTERNAL_SERVER_ERROR, "the model is unavailable", false),
@@ -151,6 +182,82 @@ async fn rejections_follow_the_documented_order() {
     assert_eq!(at_limit.len(), 64);
     let (status, reply) = app.invoke(&session, at_limit).await;
     assert_eq!((status, reply), (StatusCode::OK, json!("A".repeat(64 - 13))));
+}
+
+#[tokio::test]
+async fn context_holds_identity_fields_and_only_allowlisted_headers() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(context_report));
+    let base = [(SESSION, "s"), (REQUEST_ID, "r")];
+    // (identity headers, expected token, expected callback URL)
+    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>, Option<&'a str>);
+    let cases: [Case; 5] = [
+        (&[(WAT, "preferred"), (LEGACY_WAT, "legacy")], Some("preferred"), None),
+        (&[(WAT, ""), (LEGACY_WAT, "legacy")], Some("legacy"), None),
+        (
+            &[(LEGACY_WAT, "legacy"), ("oauth2callbackurl", "https://example.com/cb")],
+            Some("legacy"),
+            Some("https://example.com/cb"),
+        ),
+        (&[(LEGACY_WAT, "")], None, None),
+        (&[], None, None),
+    ];
+    for (identity, token, callback) in cases {
+        let (status, reply) = app.invoke(&[&base[..], identity].concat(), "{}").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((reply["workload_access_token"].as_str(), reply["oauth2_callback_url"].as_str()), (token, callback));
+        // Of these headers, only a non-empty preferred token header is forwarded.
+        let forwarded = identity.iter().filter(|(name, value)| *name == WAT && !value.is_empty());
+        let expected: serde_json::Map<_, _> = forwarded.map(|(name, value)| (name.to_string(), json!(value))).collect();
+        assert_eq!(reply["headers"], Value::Object(expected), "{identity:?}");
+    }
+
+    let headers = [
+        (SESSION, "s"),
+        ("authorization", "Bearer abc"),
+        (CUSTOM, "a"),
+        (CUSTOM, ""),
+        (CUSTOM, "b"),
+        ("x-amzn-bedrock-agentcore-runtime-other", "no"),
+        ("x-amzn-trace-id", "no"),
+        ("cookie", "no"),
+        ("x-custom", "no"),
+    ];
+    let (_, reply) = app.invoke(&headers, "{}").await;
+    assert_eq!(reply["headers"], json!({ "authorization": "Bearer abc", CUSTOM: "a, b" }));
+}
+
+/// Two invocations are inside their handlers at the same time, on one app or on two.
+#[tokio::test]
+async fn interleaved_invocations_keep_their_own_context() {
+    for two_apps in [false, true] {
+        let barrier = Arc::new(Barrier::new(2));
+        let handler = move |_payload: Value| {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                // Each handler resumes after the other one has entered its own context.
+                Ok::<_, BoxError>(describe(&context::current().ok_or("no ambient context")?))
+            }
+        };
+        let first = App::new(BedrockAgentCoreApp::builder().invocation(handler.clone()));
+        let second = if two_apps { Some(App::new(BedrockAgentCoreApp::builder().invocation(handler))) } else { None };
+
+        let with_token = [(SESSION, "session-a"), (REQUEST_ID, "request-a"), (WAT, "token-a"), (CUSTOM, "a")];
+        let without_token = [(SESSION, "session-b"), (REQUEST_ID, "request-b")];
+        let (a, b) = tokio::join!(
+            first.invoke(&with_token, "{}"),
+            second.as_ref().unwrap_or(&first).invoke(&without_token, "{}")
+        );
+        let expected_a = json!({
+            "session_id": "session-a", "request_id": "request-a", "workload_access_token": "token-a",
+            "oauth2_callback_url": null, "headers": { WAT: "token-a", CUSTOM: "a" },
+        });
+        let expected_b = json!({
+            "session_id": "session-b", "request_id": "request-b", "workload_access_token": null,
+            "oauth2_callback_url": null, "headers": {},
+        });
+        assert_eq!((a, b), ((StatusCode::OK, expected_a), (StatusCode::OK, expected_b)), "two apps: {two_apps}");
+    }
 }
 
 #[tokio::test]
