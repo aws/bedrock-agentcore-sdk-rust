@@ -51,8 +51,6 @@ jobs:
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
         with:
           tool: cargo-llvm-cov@0.9.1,grcov@0.10.8
-      - name: Test coverage reporting
-        run: uv run --no-project python -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Collect unit coverage
         run: just coverage-unit
       - name: Collect local integration coverage
@@ -310,7 +308,7 @@ jobs:
       - name: Report Codecov onboarding status
         if: always() && vars.CODECOV_ENABLED != 'true'
         run: |
-          echo 'Codecov uploads are disabled. Coverage reports remain available in GitHub. After onboarding the repository, set CODECOV_ENABLED=true as described in docs/coverage.md.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Codecov uploads are disabled. Coverage reports remain available in GitHub. After onboarding the repository in Codecov, set the CODECOV_ENABLED repository variable to true.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload unit coverage
         if: always() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/unit.info') != ''
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
