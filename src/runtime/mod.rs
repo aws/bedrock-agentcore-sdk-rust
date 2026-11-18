@@ -10,15 +10,23 @@
 //!
 //! The server takes these steps in order. The first failure decides the reply.
 //!
-//! 1. Read the body. A body over the limit gets `413`.
+//! 1. Read the body. A body over the limit gets `413`. A `Content-Encoding` other than
+//!    `identity` gets `415`. The `Content-Type` header is not checked.
 //! 2. Parse the body as JSON. A failure gets `400 {"error": "Invalid JSON", "details": ..}`.
 //! 3. Find the session ID in the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` header,
 //!    then in a top-level `sessionId` string of the body. Empty values do not count.
 //!    A request without one gets `400`.
 //! 4. Decode the body into the handler's request type. A failure gets
 //!    `400 {"error": "Invalid request body format", "details": ..}`.
-//! 5. Call the handler. An `Err` gets `500 {"error": <Display text of the error>}`.
+//! 5. Call the handler. An `Err` gets `500 {"error": <Display text of the error>}` and
+//!    a panic gets `500 {"error": "Internal error"}`.
+//! 6. Encode the handler's value by the `Accept` header. See [`Response`].
+//!
+//! Every error reply of the steps above is a JSON object with an `error` string, and
+//! so is the `404` for an unknown path. A known path with another method gets `405`
+//! with an `Allow` header and an empty body.
 
+mod body;
 mod handler;
 mod headers;
 mod invocations;
@@ -184,6 +192,7 @@ impl BedrockAgentCoreApp {
             .route("/invocations", post(invocations::invocations))
             .layer(DefaultBodyLimit::max(self.body_limit))
             .route("/ping", get(ping))
+            .fallback(invocations::not_found)
             .with_state(self.state.clone())
     }
 }

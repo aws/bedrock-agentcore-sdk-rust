@@ -7,8 +7,8 @@ use std::{
 
 use axum::{
     Router,
-    body::Body,
-    http::{Request, StatusCode, header::CONTENT_TYPE},
+    body::{Body, Bytes},
+    http::{HeaderMap, Request, StatusCode, header::CONTENT_TYPE},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,6 +48,19 @@ impl App {
             request = request.header(*name, *value);
         }
         self.0.clone().oneshot(request.body(body.into()).unwrap()).await.unwrap()
+    }
+
+    /// Sends a request and collects the reply.
+    async fn fetch(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Body>,
+    ) -> (u16, HeaderMap, Bytes) {
+        let response = self.send(method, path, headers, body).await;
+        let (parts, body) = response.into_parts();
+        (parts.status.as_u16(), parts.headers, axum::body::to_bytes(body, usize::MAX).await.unwrap())
     }
 
     /// Posts an invocation and expects a JSON reply.
@@ -257,6 +270,233 @@ async fn interleaved_invocations_keep_their_own_context() {
             "oauth2_callback_url": null, "headers": {},
         });
         assert_eq!((a, b), ((StatusCode::OK, expected_a), (StatusCode::OK, expected_b)), "two apps: {two_apps}");
+    }
+}
+
+#[derive(Deserialize)]
+struct Command {
+    reply: String,
+    #[serde(default)]
+    big: u64,
+}
+
+/// One handler that produces each kind of reply.
+async fn replies(command: Command) -> Result<Response, BoxError> {
+    Ok(match command.reply.as_str() {
+        "string" => Response::json("line 1\n\"quoted\""),
+        "object" => Response::json(json!({ "a": [1, null] })),
+        "null" => Response::json(()),
+        "created" => Response::with_status(StatusCode::CREATED, json!({ "id": 7 })),
+        "unprocessable" => Response::with_status(StatusCode::UNPROCESSABLE_ENTITY, "bad input"),
+        "raw" => Response::from_http(
+            axum::http::Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .header("content-type", "application/x-custom")
+                .header("x-agent", "raw")
+                .body(vec![0u8, 159, 255].into())?,
+        ),
+        "no-content" => {
+            Response::from_http(axum::http::Response::builder().status(StatusCode::NO_CONTENT).body(().into())?)
+        }
+        "big" => Response::json(command.big),
+        "panic" => panic!("SECRET panic detail"),
+        other => return Err(format!("unknown reply {other}").into()),
+    })
+}
+
+#[tokio::test]
+async fn replies_are_encoded_by_accept_and_raw_responses_are_not() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(replies));
+    const JSON: &str = "application/json";
+    const TEXT: &str = "text/plain; charset=utf-8";
+    const BINARY: &str = "application/octet-stream";
+    let string_json = r#""line 1\n\"quoted\"""#.as_bytes();
+    // (reply, Accept, status, content type, body)
+    type Case<'a> = (&'a str, Option<&'a str>, u16, &'a str, &'a [u8]);
+    let cases: [Case; 14] = [
+        ("string", None, 200, JSON, string_json),
+        ("string", Some("text/plain"), 200, TEXT, b"line 1\n\"quoted\""),
+        ("string", Some("application/octet-stream"), 200, BINARY, string_json),
+        ("object", Some("*/*"), 200, JSON, br#"{"a":[1,null]}"#),
+        ("object", Some("text/plain"), 200, TEXT, br#"{"a":[1,null]}"#),
+        ("object", Some("application/octet-stream"), 200, BINARY, br#"{"a":[1,null]}"#),
+        ("object", Some("text/html"), 200, JSON, br#"{"a":[1,null]}"#),
+        ("object", Some("application/json;q=0, text/plain"), 200, TEXT, br#"{"a":[1,null]}"#),
+        ("null", Some("text/plain"), 200, TEXT, b"null"),
+        ("created", None, 201, JSON, br#"{"id":7}"#),
+        ("unprocessable", Some("text/plain"), 422, TEXT, b"bad input"),
+        ("raw", Some("text/plain"), 202, "application/x-custom", &[0, 159, 255]),
+        ("raw", None, 202, "application/x-custom", &[0, 159, 255]),
+        ("no-content", Some("application/json"), 204, "", b""),
+    ];
+    for (reply, accept, status, content_type, body) in cases {
+        let mut headers = vec![(SESSION, "s")];
+        headers.extend(accept.map(|accept| ("accept", accept)));
+        let (actual, headers, bytes) =
+            app.fetch("POST", "/invocations", &headers, json!({ "reply": reply }).to_string()).await;
+        let actual_type = headers.get(CONTENT_TYPE).map_or("", |value| value.to_str().unwrap());
+        assert_eq!((actual, actual_type, &*bytes), (status, content_type, body), "reply {reply}, Accept {accept:?}");
+    }
+    let (_, headers, _) = app.fetch("POST", "/invocations", &[(SESSION, "s")], r#"{"reply":"raw"}"#).await;
+    assert_eq!(headers["x-agent"], "raw");
+}
+
+#[tokio::test]
+async fn request_bodies_are_decoded_strictly_and_content_type_is_not_checked() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(replies));
+    let nested = "[".repeat(200);
+    // (headers besides the session, body, status, error)
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a [u8], u16, Option<&'a str>);
+    let cases: [Case; 15] = [
+        (&[], br#"{"reply":"null"}"#, 200, None),
+        (&[("content-type", "application/json; charset=utf-8")], br#"{"reply":"null"}"#, 200, None),
+        (&[("content-type", "text/plain")], br#"{"reply":"null"}"#, 200, None),
+        (&[("content-encoding", "identity")], br#"{"reply":"null"}"#, 200, None),
+        (&[("content-encoding", "Identity")], br#"{"reply":"null"}"#, 200, None),
+        (&[("content-encoding", "gzip")], br#"{"reply":"null"}"#, 415, Some("Unsupported Content-Encoding")),
+        (&[("content-encoding", "identity, gzip")], br#"{"reply":"null"}"#, 415, Some("Unsupported Content-Encoding")),
+        (
+            &[("content-encoding", "identity"), ("content-encoding", "gzip")],
+            br#"{"reply":"null"}"#,
+            415,
+            Some("Unsupported Content-Encoding"),
+        ),
+        // serde ignores unknown fields unless the type opts out.
+        (&[], br#"{"reply":"null","extra":true}"#, 200, None),
+        (&[], br#"{"big":1}"#, 400, Some("Invalid request body format")),
+        (&[], br#"{"reply":"null","reply":"null"}"#, 400, Some("Invalid request body format")),
+        (&[], br#"{"reply":"big","big":1.5}"#, 400, Some("Invalid request body format")),
+        (&[], b"{\"reply\":\"\xff\"}", 400, Some("Invalid JSON")),
+        (&[], nested.as_bytes(), 400, Some("Invalid JSON")),
+        (&[], br#"{"reply":"nope"}"#, 500, Some("unknown reply nope")),
+    ];
+    for (extra, body, status, error) in cases {
+        let headers = [&[(SESSION, "s")], extra].concat();
+        let (actual, _, bytes) = app.fetch("POST", "/invocations", &headers, body.to_vec()).await;
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = String::from_utf8_lossy(body);
+        assert_eq!((actual, reply.get("error").and_then(Value::as_str)), (status, error), "{extra:?} {body}");
+    }
+
+    // The typed field decides the number range: a u64 above i64::MAX survives.
+    let (_, big) = app.invoke(&[(SESSION, "s")], r#"{"reply":"big","big":18446744073709551615}"#).await;
+    assert_eq!(big, json!(u64::MAX));
+}
+
+#[tokio::test]
+async fn body_limit_counts_bytes_not_characters() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).body_limit(32));
+    let session = [(SESSION, "s")];
+    // "é" is two bytes: 24 bytes of JSON syntax and ASCII, then four or five "é".
+    let body = |count: usize| format!(r#"{{"text":"{}{}"}}"#, "a".repeat(13), "é".repeat(count));
+    assert_eq!((body(4).len(), body(4).chars().count()), (32, 28));
+    assert_eq!(app.invoke(&session, body(4)).await.0, StatusCode::OK);
+    assert_eq!(app.invoke(&session, body(5)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// A body that reports the ambient session each time the server polls it and once
+/// more when it is dropped.
+struct ContextProbe {
+    frames: u8,
+    seen_on_drop: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+fn ambient_session() -> String {
+    context::current().map_or("no context".to_owned(), |ctx| ctx.session_id().to_owned())
+}
+
+impl axum::body::HttpBody for ContextProbe {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        if self.frames == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        self.frames -= 1;
+        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(format!("[{}]", ambient_session()))))))
+    }
+}
+
+impl Drop for ContextProbe {
+    fn drop(&mut self) {
+        *self.seen_on_drop.lock().unwrap() = Some(ambient_session());
+    }
+}
+
+#[tokio::test]
+async fn raw_streaming_body_sees_the_request_context_while_it_is_read_and_dropped() {
+    let seen_on_drop = Arc::new(std::sync::Mutex::new(None));
+    let probe = seen_on_drop.clone();
+    let handler = move |_payload: Value| {
+        let body = Body::new(ContextProbe { frames: 2, seen_on_drop: probe.clone() });
+        async move { Ok::<_, BoxError>(Response::from_http(axum::http::Response::new(body))) }
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+
+    // The handler has returned before the test reads the body.
+    let response = app.send("POST", "/invocations", &[(SESSION, "stream-session")], "{}").await;
+    assert_eq!(ambient_session(), "no context");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, "[stream-session][stream-session]");
+    assert_eq!(seen_on_drop.lock().unwrap().as_deref(), Some("stream-session"));
+}
+
+/// An error whose text cannot be produced.
+#[derive(Debug)]
+struct PanicsOnDisplay;
+
+impl std::fmt::Display for PanicsOnDisplay {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        panic!("SECRET display panic")
+    }
+}
+
+impl std::error::Error for PanicsOnDisplay {}
+
+#[tokio::test]
+async fn panic_while_formatting_the_handler_error_is_a_sanitized_500() {
+    let handler = |_payload: Value| async { Err::<Value, _>(PanicsOnDisplay) };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+    let reply = app.invoke(&[(SESSION, "s")], "{}").await;
+    assert_eq!(reply, (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "Internal error" })));
+}
+
+#[tokio::test]
+async fn panic_is_a_sanitized_500_and_the_server_keeps_working() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(replies));
+    let session = [(SESSION, "s")];
+    let panicked = app.invoke(&session, r#"{"reply":"panic"}"#).await;
+    assert_eq!(panicked, (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "Internal error" })));
+    assert_eq!(app.invoke(&session, r#"{"reply":"object"}"#).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn routes_match_exact_paths_and_methods() {
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo));
+    let not_found = Some(json!({ "error": "Not found" }));
+    // (method, path, status, Allow header, JSON body)
+    let cases = [
+        ("GET", "/", 404, None, not_found.clone()),
+        ("POST", "/invocations/", 404, None, not_found.clone()),
+        ("GET", "/ping/", 404, None, not_found.clone()),
+        ("POST", "/Invocations", 404, None, not_found),
+        ("GET", "/invocations", 405, Some("POST"), None),
+        ("OPTIONS", "/invocations", 405, Some("POST"), None),
+        ("POST", "/ping", 405, Some("GET,HEAD"), None),
+        ("HEAD", "/ping", 200, None, None),
+        ("GET", "/ping?verbose=1", 200, None, Some(app.ping().await)),
+        // A query parameter does not supply the session.
+        ("POST", "/invocations?sessionId=s", 400, None, Some(json!({ "error": MISSING_SESSION }))),
+    ];
+    for (method, path, status, allow, body) in cases {
+        let (actual, headers, bytes) = app.fetch(method, path, &[], "{}").await;
+        let actual_allow = headers.get("allow").map(|value| value.to_str().unwrap());
+        assert_eq!((actual, actual_allow), (status, allow), "{method} {path}");
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).ok(), body, "{method} {path}: {bytes:?}");
     }
 }
 
