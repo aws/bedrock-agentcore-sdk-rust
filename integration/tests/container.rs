@@ -51,9 +51,21 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
     assert_eq!(ping.json::<Value>().await.unwrap()["status"], "Healthy");
 
     let payload = json!({ "prompt": "hello" });
-    let response =
-        client.post(format!("{base}/invocations")).header(SESSION, "container-session").json(&payload).send().await;
-    let reply: Value = response.unwrap().json().await.unwrap();
+    let response = client
+        .post(format!("{base}/invocations"))
+        .header(SESSION, "container-session")
+        .header("x-amzn-bedrock-agentcore-runtime-custom-test", "marker")
+        .header("x-amzn-bedrock-agentcore-runtime-custom-api-key", "SECRET-KEY")
+        .header("authorization", "Bearer SECRET-AUTH")
+        .header("x-amz-bedrock-agentcore-identity-wat", "SECRET-TOKEN")
+        .json(&payload)
+        .send()
+        .await;
+    let body = response.unwrap().text().await.unwrap();
+    // The agent returns the test marker and no other header value.
+    assert!(!body.contains("SECRET"), "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&reply["test_marker"], &reply["has_workload_access_token"]), (&json!("marker"), &json!(true)));
     assert_eq!(reply["echo"], payload);
     assert_eq!(reply["session_id"], "container-session");
     assert_eq!(reply["revision"], revision.as_str());

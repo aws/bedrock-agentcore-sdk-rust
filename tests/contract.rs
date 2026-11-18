@@ -1,10 +1,10 @@
-//! Tests that need a real socket: binding, serving and graceful shutdown.
+//! Tests that need a real socket: binding, serving, graceful shutdown and raw HTTP.
 
 mod common;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use bedrock_agentcore::{ErrorKind, RequestContext, runtime::BedrockAgentCoreApp};
+use bedrock_agentcore::{ErrorKind, RequestContext, context, runtime::BedrockAgentCoreApp};
 use common::*;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -15,6 +15,48 @@ use tokio::{
 
 async fn echo(payload: Value, ctx: RequestContext) -> Result<Value, BoxError> {
     Ok(json!({ "echo": payload, "session_id": ctx.session_id(), "request_id": ctx.request_id() }))
+}
+
+/// Reports what the handler sees in its context.
+fn describe(ctx: &RequestContext) -> Value {
+    let headers: serde_json::Map<_, _> =
+        ctx.headers().iter().map(|(name, value)| (name.to_string(), json!(value.to_str().unwrap()))).collect();
+    json!({
+        "session_id": ctx.session_id(),
+        "request_id": ctx.request_id(),
+        "workload_access_token": ctx.workload_access_token().map(|token| token.expose()),
+        "oauth2_callback_url": ctx.oauth2_callback_url(),
+        "headers": headers,
+    })
+}
+
+async fn context_report(_payload: Value, ctx: RequestContext) -> Result<Value, BoxError> {
+    let ambient = context::current().ok_or("no ambient context in the handler")?;
+    assert_eq!(describe(&ambient), describe(&ctx));
+    Ok(describe(&ctx))
+}
+
+#[tokio::test]
+async fn header_names_are_case_insensitive_and_non_text_values_count_as_absent() {
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(context_report)).await;
+    let body = r#"{"sessionId":"from-body"}"#;
+    // The session header value is not text, so the body session is used.
+    let mut request = format!(
+        "POST /invocations HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n\
+         X-AMZN-Bedrock-AgentCore-Runtime-Request-ID: Req-1\r\nAUTHORIZATION: Bearer abc\r\n\
+         X-Amzn-Bedrock-AgentCore-Runtime-CUSTOM-Tenant: Acme\r\nX-Amzn-Bedrock-AgentCore-Runtime-Session-Id: ",
+        body.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(b"\xff\xfe\r\n\r\n");
+    request.extend_from_slice(body.as_bytes());
+
+    let response = server.raw(&request).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let reply: Value = serde_json::from_str(&response[response.find("\r\n\r\n").unwrap()..]).unwrap();
+    assert_eq!((reply["session_id"].as_str(), reply["request_id"].as_str()), (Some("from-body"), Some("Req-1")));
+    assert_eq!(reply["headers"], json!({ "authorization": "Bearer abc", CUSTOM: "Acme" }));
+    server.stop().await;
 }
 
 #[tokio::test]

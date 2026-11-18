@@ -11,6 +11,8 @@
 set -euo pipefail
 
 PREFIX=rustsdk_ci_
+# The one custom request header that the runtime forwards to the test agent.
+CUSTOM_HEADER=X-Amzn-Bedrock-AgentCore-Runtime-Custom-Test
 MANIFEST=${FIXTURE_MANIFEST:-fixture-manifest.json}
 READY_DEADLINE_SECONDS=${READY_DEADLINE_SECONDS:-600}
 DELETE_DEADLINE_SECONDS=${DELETE_DEADLINE_SECONDS:-600}
@@ -75,6 +77,7 @@ deploy() {
     --agent-runtime-artifact "containerConfiguration={containerUri=$ECR_REPOSITORY_URI@$digest}" \
     --role-arn "$RUNTIME_ROLE_ARN" \
     --network-configuration networkMode=PUBLIC \
+    --request-header-configuration "requestHeaderAllowlist=[$CUSTOM_HEADER]" \
     --tags "repository=$FIXTURE_REPOSITORY,owner=$FIXTURE_OWNER,revision=$AGENT_REVISION,expires-at=$(( $(date +%s) + FIXTURE_TTL_SECONDS ))")
   id=$(jq -r .agentRuntimeId <<<"$created")
   arn=$(jq -r .agentRuntimeArn <<<"$created")

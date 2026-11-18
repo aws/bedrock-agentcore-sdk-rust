@@ -9,6 +9,9 @@ use serde_json::Value;
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
 pub const SESSION: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
+pub const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
+pub const WAT: &str = "x-amz-bedrock-agentcore-identity-wat";
+pub const CUSTOM: &str = "x-amzn-bedrock-agentcore-runtime-custom-tenant";
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -51,6 +54,17 @@ impl Server {
         let status = response.status();
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json", "status {status}");
         (status, response.json().await.unwrap())
+    }
+
+    /// Sends raw bytes on a new connection, closes the write side and returns the reply.
+    pub async fn raw(&self, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(self.base.trim_start_matches("http://")).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        timeout(DEADLINE, stream.read_to_end(&mut response)).await.expect("no response").unwrap();
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     pub async fn ping(&self) -> Value {
