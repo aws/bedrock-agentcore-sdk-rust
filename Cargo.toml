@@ -9,7 +9,7 @@ repository = "https://github.com/aws/bedrock-agentcore-sdk-rust"
 readme = "README.md"
 keywords = ["aws", "bedrock", "agentcore", "agents"]
 categories = ["api-bindings"]
-exclude = ["/.github"]
+exclude = ["/integration", "/.github"]
 
 [features]
 default = ["runtime"]
@@ -44,10 +44,12 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid = "1"
 
@@ -69,4 +71,12 @@ required-features = ["runtime"]
 
 [[example]]
 name = "streaming"
+required-features = ["runtime"]
+
+[[test]]
+name = "contract"
+required-features = ["runtime"]
+
+[[test]]
+name = "logging"
 required-features = ["runtime"]

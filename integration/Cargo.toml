@@ -1,0 +1,37 @@
+# The test agent and the black-box tests that drive its image: locally through
+# Docker and deployed through the AgentCore InvokeAgentRuntime API. This package
+# is not part of the published crate and keeps its own lock file.
+[package]
+name = "agentcore-integration-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+# The live tests need the AWS SDK. The container test and the agent do not, so
+# the SDK is compiled only with this feature.
+[features]
+live = ["dep:aws-config", "dep:aws-sdk-bedrockagentcore"]
+
+[dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
+aws-sdk-bedrockagentcore = { version = "1", optional = true }
+bedrock-agentcore = { path = ".." }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[[test]]
+name = "live"
+required-features = ["live"]
+
+# The optional AWS SDK dependencies are used by tests/live.rs only, which Cargo
+# does not count as a use by the package.
+[lints.cargo]
+unused_dependencies = "allow"
