@@ -20,7 +20,8 @@
 //!    `400 {"error": "Invalid request body format", "details": ..}`.
 //! 5. Call the handler. An `Err` gets `500 {"error": <Display text of the error>}` and
 //!    a panic gets `500 {"error": "Internal error"}`.
-//! 6. Encode the handler's value by the `Accept` header. See [`Response`].
+//! 6. Encode the handler's value by the `Accept` header, or send its stream as
+//!    Server-Sent Events. See [`Response`].
 //!
 //! Every error reply of the steps above is a JSON object with an `error` string, and
 //! so is the `404` for an unknown path. A known path with another method gets `405`
@@ -38,7 +39,7 @@ mod tests;
 use std::{
     fmt,
     net::SocketAddr,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -60,6 +61,7 @@ const DEFAULT_BODY_LIMIT: usize = 1024 * 1024;
 struct AppState {
     handler: handler::Erased,
     healthy_since: u64,
+    stream_heartbeat: Duration,
 }
 
 /// Configures a [`BedrockAgentCoreApp`]. Create one with [`BedrockAgentCoreApp::builder`].
@@ -68,6 +70,7 @@ pub struct Builder {
     handler: Option<handler::Erased>,
     bind: Option<SocketAddr>,
     body_limit: usize,
+    stream_heartbeat: Duration,
 }
 
 impl Builder {
@@ -100,18 +103,33 @@ impl Builder {
         self
     }
 
+    /// Sets how often a quiet [`Response::stream`] sends an SSE comment line to keep
+    /// the connection open. The default is 30 seconds. The interval must be greater
+    /// than zero.
+    pub fn stream_heartbeat(mut self, interval: Duration) -> Self {
+        self.stream_heartbeat = interval;
+        self
+    }
+
     /// Builds the app.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidConfig`] when no invocation handler is set.
+    /// Returns [`ErrorKind::InvalidConfig`] when no invocation handler is set or the
+    /// stream heartbeat interval is zero.
     pub fn build(self) -> Result<BedrockAgentCoreApp, Error> {
         let handler = self.handler.ok_or_else(|| {
             Error::new(ErrorKind::InvalidConfig, "an invocation handler is required: call Builder::invocation")
         })?;
+        if self.stream_heartbeat.is_zero() {
+            return Err(Error::new(
+                ErrorKind::InvalidConfig,
+                "the stream heartbeat interval must be greater than zero",
+            ));
+        }
         let healthy_since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
         Ok(BedrockAgentCoreApp {
-            state: AppState { handler, healthy_since },
+            state: AppState { handler, healthy_since, stream_heartbeat: self.stream_heartbeat },
             bind: self.bind,
             body_limit: self.body_limit,
         })
@@ -140,7 +158,12 @@ pub struct BedrockAgentCoreApp {
 impl BedrockAgentCoreApp {
     /// Starts the configuration of an app.
     pub fn builder() -> Builder {
-        Builder { handler: None, bind: None, body_limit: DEFAULT_BODY_LIMIT }
+        Builder {
+            handler: None,
+            bind: None,
+            body_limit: DEFAULT_BODY_LIMIT,
+            stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
+        }
     }
 
     /// Binds the configured address and serves until the process receives SIGTERM or

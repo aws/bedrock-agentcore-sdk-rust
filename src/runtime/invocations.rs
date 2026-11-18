@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tracing::Instrument;
 
 use super::{AppState, body::ScopedBody, handler::HandlerError, headers};
-use crate::context;
+use crate::{RequestContext, context};
 
 const MISSING_SESSION: &str =
     "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header or request body.";
@@ -40,21 +40,11 @@ pub(crate) async fn invocations(
     let request_id = headers::request_id(&headers);
     let span = tracing::info_span!("invocation", %request_id, session_id = tracing::field::Empty);
 
-    async move {
-        let response = respond(state, &headers, body, request_id).await;
-        let status = response.status();
-        let seconds = started.elapsed().as_secs_f64();
-        if status.is_server_error() {
-            tracing::error!(status = status.as_u16(), seconds, "invocation failed");
-        } else if status.is_client_error() {
-            tracing::warn!(status = status.as_u16(), seconds, "invocation rejected");
-        } else {
-            tracing::info!(status = status.as_u16(), seconds, "invocation completed");
-        }
-        response
-    }
-    .instrument(span)
-    .await
+    let (response, ctx) = respond(state, &headers, body, request_id).instrument(span.clone()).await;
+    // The outcome is logged when the body has been sent, which for a stream is long
+    // after this function returns.
+    let status = response.status();
+    response.map(|body| ScopedBody::wrap(body, ctx, span, status, started))
 }
 
 async fn respond(
@@ -62,43 +52,46 @@ async fn respond(
     headers: &HeaderMap,
     body: Result<Bytes, BytesRejection>,
     request_id: String,
-) -> Response {
+) -> (Response, Option<RequestContext>) {
     // Every field value and every member of a list must be `identity`.
     let unsupported = headers.get_all(CONTENT_ENCODING).iter().any(|value| {
         let codings = value.to_str().unwrap_or("?").split(',').map(str::trim);
         codings.filter(|coding| !coding.is_empty()).any(|coding| !coding.eq_ignore_ascii_case("identity"))
     });
     if unsupported {
-        return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Content-Encoding", None);
+        return (error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Content-Encoding", None), None);
     }
     let body = match body {
         Ok(body) => body,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", None);
+            return (error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", None), None);
         }
         Err(rejection) => {
-            return error_response(StatusCode::BAD_REQUEST, "Failed to read request body", Some(rejection.body_text()));
+            let details = Some(rejection.body_text());
+            return (error_response(StatusCode::BAD_REQUEST, "Failed to read request body", details), None);
         }
     };
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, "Invalid JSON", Some(error.to_string())),
+        Err(error) => {
+            return (error_response(StatusCode::BAD_REQUEST, "Invalid JSON", Some(error.to_string())), None);
+        }
     };
     let body_session =
         || payload.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
     let Some(session_id) = headers::session_id(headers).or_else(body_session) else {
-        return error_response(StatusCode::BAD_REQUEST, MISSING_SESSION, None);
+        return (error_response(StatusCode::BAD_REQUEST, MISSING_SESSION, None), None);
     };
     drop(payload);
     tracing::Span::current().record("session_id", session_id.as_str());
 
     let ctx = headers::context(headers, session_id, request_id);
-    match context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await {
+    let response = match context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await {
         Ok(response) => {
             // Several Accept fields mean the same as one field with a comma-separated list.
             let accept: Vec<&str> = headers.get_all(ACCEPT).iter().filter_map(|value| value.to_str().ok()).collect();
-            // The body can be a stream that is read after this function returns.
-            response.into_http(&accept.join(",")).map(|body| ScopedBody::wrap(body, ctx, tracing::Span::current()))
+            // The conversion can drop the handler's stream, whose destructors may read the context.
+            context::sync_scope(ctx.clone(), || response.into_http(Some(&accept.join(",")), state.stream_heartbeat))
         }
         Err(HandlerError::Decode(error)) => {
             error_response(StatusCode::BAD_REQUEST, "Invalid request body format", Some(error.to_string()))
@@ -113,5 +106,6 @@ async fn respond(
             tracing::error!("the invocation handler panicked");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal error", None)
         }
-    }
+    };
+    (response, Some(ctx))
 }

@@ -1,28 +1,83 @@
 use std::{
     pin::Pin,
     task::{Context, Poll},
+    time::Instant,
 };
 
-use axum::body::{Body, Bytes, HttpBody};
+use axum::{
+    body::{Body, Bytes, HttpBody},
+    http::StatusCode,
+};
 use http_body::{Frame, SizeHint};
 use tracing::Span;
 
 use crate::{RequestContext, context};
 
-/// A response body that keeps the invocation's context and tracing span in place
-/// while it is read. The server reads a streaming body after the handler's future
-/// has completed, so the scope around that future does not cover it.
+/// The body of an invocation response. It does two things for as long as the server
+/// reads it, which for a stream is long after the handler's future has completed:
+///
+/// - It keeps the invocation's context and tracing span in place during each poll and
+///   during the drop of the inner body.
+/// - It logs the outcome of the invocation once, when the body ends, fails or is
+///   dropped before its end.
 pub(crate) struct ScopedBody {
     // `None` only while the body is being dropped.
     inner: Option<Body>,
-    ctx: RequestContext,
+    // `None` for a rejection that was sent before the context existed.
+    ctx: Option<RequestContext>,
     span: Span,
+    status: StatusCode,
+    started: Instant,
+    logged: bool,
 }
 
 impl ScopedBody {
-    pub(crate) fn wrap(inner: Body, ctx: RequestContext, span: Span) -> Body {
-        Body::new(Self { inner: Some(inner), ctx, span })
+    pub(crate) fn wrap(
+        inner: Body,
+        ctx: Option<RequestContext>,
+        span: Span,
+        status: StatusCode,
+        started: Instant,
+    ) -> Body {
+        let mut body = Self { inner: Some(inner), ctx, span, status, started, logged: false };
+        // The server does not poll a body that is already at its end.
+        body.log_if_ended();
+        Body::new(body)
     }
+
+    fn scoped<R>(ctx: &Option<RequestContext>, span: &Span, f: impl FnOnce() -> R) -> R {
+        match ctx {
+            Some(ctx) => context::sync_scope(ctx.clone(), || span.in_scope(f)),
+            None => span.in_scope(f),
+        }
+    }
+
+    fn log_if_ended(&mut self) {
+        if self.inner.as_ref().is_none_or(Body::is_end_stream) {
+            self.log(Outcome::Sent);
+        }
+    }
+
+    fn log(&mut self, outcome: Outcome) {
+        if std::mem::replace(&mut self.logged, true) {
+            return;
+        }
+        let (status, seconds) = (self.status.as_u16(), self.started.elapsed().as_secs_f64());
+        self.span.in_scope(|| match outcome {
+            Outcome::Failed => tracing::error!(status, seconds, "invocation response body failed"),
+            Outcome::Dropped => tracing::warn!(status, seconds, "invocation response dropped before its end"),
+            Outcome::Sent if self.status.is_server_error() => tracing::error!(status, seconds, "invocation failed"),
+            Outcome::Sent if self.status.is_client_error() => tracing::warn!(status, seconds, "invocation rejected"),
+            Outcome::Sent => tracing::info!(status, seconds, "invocation completed"),
+        });
+    }
+}
+
+enum Outcome {
+    Sent,
+    Failed,
+    /// The client disconnected, or the server shut the connection down.
+    Dropped,
 }
 
 impl HttpBody for ScopedBody {
@@ -32,7 +87,14 @@ impl HttpBody for ScopedBody {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         let Some(inner) = this.inner.as_mut() else { return Poll::Ready(None) };
-        context::sync_scope(this.ctx.clone(), || this.span.in_scope(|| Pin::new(inner).poll_frame(cx)))
+        let frame = Self::scoped(&this.ctx, &this.span, || Pin::new(inner).poll_frame(cx));
+        match &frame {
+            Poll::Pending => {}
+            Poll::Ready(None) => this.log(Outcome::Sent),
+            Poll::Ready(Some(Err(_))) => this.log(Outcome::Failed),
+            Poll::Ready(Some(Ok(_))) => this.log_if_ended(),
+        }
+        frame
     }
 
     fn is_end_stream(&self) -> bool {
@@ -45,10 +107,11 @@ impl HttpBody for ScopedBody {
 }
 
 /// The source of a streaming body can read the context in its destructor, for
-/// example to log that the client disconnected.
+/// example to release what it holds for the session.
 impl Drop for ScopedBody {
     fn drop(&mut self) {
+        self.log(Outcome::Dropped);
         let inner = self.inner.take();
-        context::sync_scope(self.ctx.clone(), || self.span.in_scope(|| drop(inner)));
+        Self::scoped(&self.ctx, &self.span, || drop(inner));
     }
 }
