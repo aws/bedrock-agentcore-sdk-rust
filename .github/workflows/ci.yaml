@@ -22,6 +22,7 @@ permissions:
 env:
   TESTED_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
   IMAGE: agentcore-rust-sdk-test-agent:local
+  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   build-and-test:
