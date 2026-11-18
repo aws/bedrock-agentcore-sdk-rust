@@ -30,6 +30,8 @@ use std::{fmt, future::Future, sync::Arc};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 
+use crate::tasks::AsyncTasks;
+
 tokio::task_local! {
     static CURRENT: RequestContext;
 }
@@ -100,6 +102,7 @@ struct Inner {
     workload_access_token: Option<WorkloadAccessToken>,
     oauth2_callback_url: Option<String>,
     headers: HeaderMap,
+    tasks: AsyncTasks,
 }
 
 impl RequestContext {
@@ -116,6 +119,7 @@ impl RequestContext {
                 workload_access_token: None,
                 oauth2_callback_url: None,
                 headers: HeaderMap::new(),
+                tasks: AsyncTasks::new(),
             },
         }
     }
@@ -155,6 +159,14 @@ impl RequestContext {
     /// sensitive, so `Debug` output of the map does not show it.
     pub fn headers(&self) -> &HeaderMap {
         &self.inner.headers
+    }
+}
+
+impl RequestContext {
+    /// The registry of background work of the app that received this invocation.
+    /// Work tracked here makes the app report `HealthyBusy`. See [`crate::tasks`].
+    pub fn tasks(&self) -> &AsyncTasks {
+        &self.inner.tasks
     }
 }
 
@@ -201,6 +213,13 @@ impl RequestContextBuilder {
     pub fn header(mut self, name: HeaderName, mut value: HeaderValue) -> Self {
         value.set_sensitive(true);
         self.inner.headers.append(name, value);
+        self
+    }
+
+    /// Sets the registry returned by [`RequestContext::tasks`]. The default is a new
+    /// empty registry.
+    pub fn tasks(mut self, tasks: AsyncTasks) -> Self {
+        self.inner.tasks = tasks;
         self
     }
 

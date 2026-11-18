@@ -3,6 +3,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 use crate::{
     RequestContext,
     context::{RequestContextBuilder, WorkloadAccessToken},
+    tasks::AsyncTasks,
 };
 
 const SESSION_ID: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
@@ -30,8 +31,13 @@ fn is_forwarded(name: &HeaderName) -> bool {
     name == AUTHORIZATION || name == WORKLOAD_ACCESS_TOKEN || name.as_str().starts_with(CUSTOM_PREFIX)
 }
 
-pub(crate) fn context(headers: &HeaderMap, session_id: String, request_id: String) -> RequestContext {
-    let mut builder: RequestContextBuilder = RequestContext::builder(session_id).request_id(request_id);
+pub(crate) fn context(
+    headers: &HeaderMap,
+    session_id: String,
+    request_id: String,
+    tasks: AsyncTasks,
+) -> RequestContext {
+    let mut builder: RequestContextBuilder = RequestContext::builder(session_id).request_id(request_id).tasks(tasks);
     if let Some(token) = text(headers, WORKLOAD_ACCESS_TOKEN).or_else(|| text(headers, LEGACY_WORKLOAD_ACCESS_TOKEN)) {
         builder = builder.workload_access_token(WorkloadAccessToken::new(token));
     }
