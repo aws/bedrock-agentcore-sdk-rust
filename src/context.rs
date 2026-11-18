@@ -6,7 +6,8 @@
 //!
 //! # Work that outlives the handler
 //!
-//! The ambient context belongs to the handler's future. A task started with
+//! The ambient context covers the handler's future and the body of its response,
+//! including a streaming body that is read after the handler returns. A task started with
 //! `tokio::spawn` does not inherit it. Move a clone into the task with [`scope`]:
 //!
 //! ```
@@ -43,6 +44,13 @@ pub fn scope<F: Future>(ctx: RequestContext, future: F) -> impl Future<Output = 
     // Not an `async fn`: the scoped future must exist from this call on, so that
     // dropping it before its first poll still drops `future` inside the context.
     CURRENT.scope(ctx, future)
+}
+
+/// Runs `f` with `ctx` as the ambient context. The server uses it around each poll of
+/// a response body, which happens after the handler's future has completed.
+#[cfg(feature = "runtime")]
+pub(crate) fn sync_scope<R>(ctx: RequestContext, f: impl FnOnce() -> R) -> R {
+    CURRENT.sync_scope(ctx, f)
 }
 
 /// The context of the invocation that the calling code runs in.

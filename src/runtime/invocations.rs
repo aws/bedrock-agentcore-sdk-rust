@@ -4,13 +4,16 @@ use axum::{
     Json,
     body::Bytes,
     extract::{State, rejection::BytesRejection},
-    http::{HeaderMap, StatusCode},
+    http::{
+        HeaderMap, StatusCode,
+        header::{ACCEPT, CONTENT_ENCODING},
+    },
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use super::{AppState, handler::HandlerError, headers};
+use super::{AppState, body::ScopedBody, handler::HandlerError, headers};
 use crate::context;
 
 const MISSING_SESSION: &str =
@@ -22,6 +25,10 @@ pub(crate) fn error_response(status: StatusCode, error: &str, details: Option<St
         None => json!({ "error": error }),
     };
     (status, Json(body)).into_response()
+}
+
+pub(crate) async fn not_found() -> Response {
+    error_response(StatusCode::NOT_FOUND, "Not found", None)
 }
 
 pub(crate) async fn invocations(
@@ -56,6 +63,14 @@ async fn respond(
     body: Result<Bytes, BytesRejection>,
     request_id: String,
 ) -> Response {
+    // Every field value and every member of a list must be `identity`.
+    let unsupported = headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        let codings = value.to_str().unwrap_or("?").split(',').map(str::trim);
+        codings.filter(|coding| !coding.is_empty()).any(|coding| !coding.eq_ignore_ascii_case("identity"))
+    });
+    if unsupported {
+        return error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Content-Encoding", None);
+    }
     let body = match body {
         Ok(body) => body,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
@@ -78,16 +93,25 @@ async fn respond(
     tracing::Span::current().record("session_id", session_id.as_str());
 
     let ctx = headers::context(headers, session_id, request_id);
-    match context::scope(ctx.clone(), state.handler.call(body, ctx)).await {
-        Ok(response) => response.into_http(),
+    match context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await {
+        Ok(response) => {
+            // Several Accept fields mean the same as one field with a comma-separated list.
+            let accept: Vec<&str> = headers.get_all(ACCEPT).iter().filter_map(|value| value.to_str().ok()).collect();
+            // The body can be a stream that is read after this function returns.
+            response.into_http(&accept.join(",")).map(|body| ScopedBody::wrap(body, ctx, tracing::Span::current()))
+        }
         Err(HandlerError::Decode(error)) => {
             error_response(StatusCode::BAD_REQUEST, "Invalid request body format", Some(error.to_string()))
         }
         Err(HandlerError::Failed(error)) => {
             // AgentCore Runtime does not relay this reply to the caller, who is sent
             // to the logs instead. The reason must therefore be in the logs.
-            tracing::error!(error = %error, "invocation handler returned an error");
-            error_response(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string(), None)
+            tracing::error!(error, "invocation handler returned an error");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, None)
+        }
+        Err(HandlerError::Panicked) => {
+            tracing::error!("the invocation handler panicked");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal error", None)
         }
     }
 }
