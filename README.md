@@ -4,6 +4,32 @@ The Rust SDK for [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agent
 
 This crate is under development.
 
+## Host an agent on AgentCore Runtime
+
+```rust
+use bedrock_agentcore::{RequestContext, runtime::BedrockAgentCoreApp};
+use serde_json::{Value, json};
+
+async fn handle(payload: Value, ctx: RequestContext) -> Result<Value, std::convert::Infallible> {
+    Ok(json!({ "echo": payload, "session_id": ctx.session_id() }))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), bedrock_agentcore::Error> {
+    BedrockAgentCoreApp::builder().invocation(handle).build()?.run().await
+}
+```
+
+The app serves `POST /invocations` and `GET /ping` on port 8080. [examples/echo.rs](examples/echo.rs) is a complete agent.
+
+## Development
+
+```sh
+just build
+just test
+just check
+```
+
 ## Security
 
 See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
