@@ -24,3 +24,5 @@ jobs:
         run: just build
       - name: Test
         run: just test
+      - name: Check
+        run: just check

@@ -2,11 +2,45 @@
 name = "bedrock-agentcore"
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.94.1"
 description = "Amazon Bedrock AgentCore SDK for Rust"
 license = "Apache-2.0"
 repository = "https://github.com/aws/bedrock-agentcore-sdk-rust"
 readme = "README.md"
 keywords = ["aws", "bedrock", "agentcore", "agents"]
 categories = ["api-bindings"]
+exclude = ["/.github"]
+
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:axum",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:uuid",
+]
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "json"], optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1.48", features = ["net", "signal"], optional = true }
+tracing = { version = "0.1", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+uuid = "1"
+
+[[example]]
+name = "echo"
+required-features = ["runtime"]
+
+[package.metadata.docs.rs]
+all-features = true
