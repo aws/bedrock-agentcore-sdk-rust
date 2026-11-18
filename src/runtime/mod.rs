@@ -74,6 +74,7 @@ pub struct Builder {
     bind: Option<SocketAddr>,
     body_limit: usize,
     stream_heartbeat: Duration,
+    shutdown_grace: Duration,
     routes: Vec<Router>,
 }
 
@@ -128,6 +129,16 @@ impl Builder {
     /// than zero.
     pub fn stream_heartbeat(mut self, interval: Duration) -> Self {
         self.stream_heartbeat = interval;
+        self
+    }
+
+    /// Sets how long a shutdown waits for requests in flight and tracked background
+    /// tasks. The default is 30 seconds. See [`BedrockAgentCoreApp::run`].
+    ///
+    /// With `Duration::MAX` the shutdown has no deadline and waits until everything
+    /// has finished.
+    pub fn shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
         self
     }
 
@@ -198,7 +209,14 @@ impl Builder {
                 .unwrap_or("routes overlap");
             Error::new(ErrorKind::InvalidConfig, format!("the routes cannot be combined: {reason}"))
         })?;
-        Ok(BedrockAgentCoreApp { state, router, has_routes, bind: self.bind, body_limit })
+        Ok(BedrockAgentCoreApp {
+            state,
+            router,
+            has_routes,
+            bind: self.bind,
+            body_limit,
+            shutdown_grace: self.shutdown_grace,
+        })
     }
 }
 
@@ -221,6 +239,7 @@ pub struct BedrockAgentCoreApp {
     has_routes: bool,
     bind: Option<SocketAddr>,
     body_limit: usize,
+    shutdown_grace: Duration,
 }
 
 impl BedrockAgentCoreApp {
@@ -232,26 +251,55 @@ impl BedrockAgentCoreApp {
             bind: None,
             body_limit: DEFAULT_BODY_LIMIT,
             stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
+            shutdown_grace: Duration::from_secs(30),
             routes: Vec::new(),
         }
     }
 
     /// Binds the configured address and serves until the process receives SIGTERM or
-    /// Ctrl-C. In-flight requests finish before this method returns.
+    /// Ctrl-C.
+    ///
+    /// # Shutdown
+    ///
+    /// On the signal the server stops accepting connections. Requests in flight,
+    /// streams and tracked background tasks ([`crate::tasks`]) then get the grace
+    /// period to finish ([`Builder::shutdown_grace`], 30 seconds by default). The grace
+    /// period starts at the signal, not at startup.
+    ///
+    /// When everything finishes in time, this method returns `Ok`. Otherwise, at the
+    /// end of the grace period the server cancels the requests that are still in
+    /// flight, on all routes. A handler that is still running is dropped and its
+    /// client gets a `503` reply. A response body that is still being sent fails, and
+    /// its stream is dropped. The server then waits up to half a second for its
+    /// connections to close and returns [`ErrorKind::ShutdownTimeout`].
+    ///
+    /// Cancellation takes effect when the handler or the stream is next polled. Two
+    /// kinds of work can therefore outlast the return of this method, until they end
+    /// or the process exits:
+    ///
+    /// - A handler, a stream or a destructor that blocks its thread without yielding.
+    /// - A stream whose client has stopped reading. The server does not poll the
+    ///   stream while it cannot write, so the stream is dropped only when the
+    ///   connection closes.
+    ///
+    /// The server also cannot stop work that it does not own: tasks that your code
+    /// spawned, including tracked background tasks, and blocking work that has
+    /// started.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorKind::Bind`] when the address cannot be bound. Returns
     /// [`ErrorKind::Serve`] when the signal handlers cannot be installed or the server
-    /// stops with an I/O error.
+    /// stops with an I/O error. Returns [`ErrorKind::ShutdownTimeout`] as described
+    /// above.
     pub async fn run(self) -> Result<(), Error> {
-        let shutdown = serve::os_shutdown_signal()?;
+        let signal = serve::os_shutdown_signal()?;
         let listener = serve::bind(self.bind.unwrap_or_else(serve::default_bind_addr)).await?;
-        serve::serve(listener, self.standalone_router(), shutdown).await
+        self.serve_until(listener, signal).await
     }
 
     /// Serves on a listener that the caller has bound, until the process receives
-    /// SIGTERM or Ctrl-C. In-flight requests finish before this method returns.
+    /// SIGTERM or Ctrl-C. Shutdown works as described for [`run`](Self::run).
     ///
     /// Use it to listen on an ephemeral port: bind port 0 and read the address from
     /// the listener before calling this method.
@@ -259,25 +307,37 @@ impl BedrockAgentCoreApp {
     /// # Errors
     ///
     /// Returns [`ErrorKind::Serve`] when the signal handlers cannot be installed or
-    /// the server stops with an I/O error.
+    /// the server stops with an I/O error, and [`ErrorKind::ShutdownTimeout`] as
+    /// described for [`run`](Self::run).
     pub async fn serve(self, listener: tokio::net::TcpListener) -> Result<(), Error> {
-        let shutdown = serve::os_shutdown_signal()?;
-        serve::serve(listener, self.standalone_router(), shutdown).await
+        let signal = serve::os_shutdown_signal()?;
+        self.serve_until(listener, signal).await
     }
 
     /// Serves on a listener that the caller has bound, until `shutdown` completes.
-    /// The server then stops accepting connections, and in-flight requests finish
-    /// before this method returns. It installs no signal handlers.
+    /// Shutdown then works as described for [`run`](Self::run). This method installs
+    /// no signal handlers.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::Serve`] when the server stops with an I/O error.
+    /// Returns [`ErrorKind::Serve`] when the server stops with an I/O error, and
+    /// [`ErrorKind::ShutdownTimeout`] as described for [`run`](Self::run).
     pub async fn serve_with_shutdown(
         self,
         listener: tokio::net::TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Error> {
-        serve::serve(listener, self.standalone_router(), shutdown).await
+        self.serve_until(listener, shutdown).await
+    }
+
+    async fn serve_until(
+        self,
+        listener: tokio::net::TcpListener,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), Error> {
+        let router = self.standalone_router();
+        let shutdown = serve::Shutdown { grace: self.shutdown_grace, tasks: self.state.tasks };
+        serve::serve(listener, router, signal, shutdown).await
     }
 
     /// The router that the app serves by itself. An app without routes of the
@@ -309,8 +369,9 @@ impl BedrockAgentCoreApp {
     /// # Serving
     ///
     /// Shutdown and the listen address are yours to handle when you serve this
-    /// router yourself: the setting [`Builder::bind`] applies only to
-    /// [`run`](Self::run).
+    /// router yourself: the settings [`Builder::bind`] and
+    /// [`Builder::shutdown_grace`] apply only to [`run`](Self::run) and the `serve`
+    /// methods.
     pub fn router(&self) -> Router {
         self.router.clone()
     }
@@ -327,6 +388,7 @@ impl fmt::Debug for BedrockAgentCoreApp {
         f.debug_struct("BedrockAgentCoreApp")
             .field("bind", &self.bind)
             .field("body_limit", &self.body_limit)
+            .field("shutdown_grace", &self.shutdown_grace)
             .finish_non_exhaustive()
     }
 }

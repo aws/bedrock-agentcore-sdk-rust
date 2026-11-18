@@ -40,12 +40,31 @@ pub(crate) async fn invocations(
     let request_id = headers::request_id(&headers);
     let span = tracing::info_span!("invocation", %request_id, session_id = tracing::field::Empty);
 
+    let mut unfinished = Unfinished { span: span.clone(), started, finished: false };
     let (response, ctx) = respond(state, &headers, body, request_id).instrument(span.clone()).await;
+    unfinished.finished = true;
     // The outcome is logged when the body has been sent, which for a stream is long
     // after this function returns.
     let status = response.status();
     let stream_failed = response.extensions().get::<StreamFailed>().cloned();
     response.map(|body| ScopedBody::wrap(body, ctx, span, status, started, stream_failed))
+}
+
+/// Logs an invocation whose handler was dropped before it returned: the client
+/// disconnected, or the shutdown deadline passed. The line carries the IDs of the span.
+struct Unfinished {
+    span: tracing::Span,
+    started: Instant,
+    finished: bool,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.finished {
+            let seconds = self.started.elapsed().as_secs_f64();
+            self.span.in_scope(|| tracing::warn!(seconds, "invocation dropped before its handler returned"));
+        }
+    }
 }
 
 async fn respond(
