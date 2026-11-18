@@ -1,4 +1,10 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use axum::body::Bytes;
 use serde::de::DeserializeOwned;
@@ -12,6 +18,31 @@ type HandlerFuture = Pin<Box<dyn Future<Output = Result<Response, HandlerError>>
 pub(crate) enum HandlerError {
     Decode(serde_json::Error),
     Failed(BoxError),
+    Panicked,
+}
+
+/// Turns an unwinding panic of the wrapped future into [`HandlerError::Panicked`].
+struct CatchPanic(Option<HandlerFuture>);
+
+impl Future for CatchPanic {
+    type Output = Result<Response, HandlerError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(future) = self.0.as_mut() else { return Poll::Ready(Err(HandlerError::Panicked)) };
+        match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => {
+                self.0 = None;
+                Poll::Ready(output)
+            }
+            Err(_) => {
+                // Dropping the future can run destructors that panic again.
+                let future = self.0.take();
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
+                Poll::Ready(Err(HandlerError::Panicked))
+            }
+        }
+    }
 }
 
 /**
@@ -53,6 +84,9 @@ pub(crate) use sealed::{Erased, Sealed};
 /// untyped payload. `O` is any [`IntoInvocationResponse`] type. `E` converts into a
 /// boxed error and its `Display` text becomes the `500` error body.
 ///
+/// A handler that panics gets `500 {"error": "Internal error"}` and the server keeps
+/// running. This holds for unwinding panics only, not with `panic = "abort"`.
+///
 /// The `Marker` parameter only separates the two signatures. The compiler infers it.
 ///
 /// This trait is sealed. Other crates cannot implement it.
@@ -70,14 +104,14 @@ where
     let call = Arc::new(call);
     Erased(Arc::new(move |body, ctx| {
         let call = call.clone();
-        Box::pin(async move {
+        Box::pin(CatchPanic(Some(Box::pin(async move {
             let request = serde_json::from_slice(&body).map_err(HandlerError::Decode)?;
             drop(body);
             match call(request, ctx).await {
                 Ok(output) => Ok(output.into_invocation_response()),
                 Err(error) => Err(HandlerError::Failed(error.into())),
             }
-        })
+        }))))
     }))
 }
 
