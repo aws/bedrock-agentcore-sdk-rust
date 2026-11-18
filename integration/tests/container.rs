@@ -70,6 +70,13 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
     assert_eq!(reply["session_id"], "container-session");
     assert_eq!(reply["revision"], revision.as_str());
 
+    // A direct caller sees the status that the agent chose. Through AgentCore Runtime
+    // the same reply is an error: see the live tests.
+    let status =
+        client.post(format!("{base}/invocations")).header(SESSION, "s").body(r#"{"action":"status","code":422}"#);
+    let status = status.send().await.unwrap();
+    assert_eq!((status.status().as_u16(), status.json::<Value>().await.unwrap()), (422, json!({ "status": 422 })));
+
     // Docker sends SIGTERM, then SIGKILL after 20 seconds. Exit code 0 shows that
     // the server stopped by itself on SIGTERM.
     docker(&["stop", "--time", "20", id]);

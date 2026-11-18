@@ -60,6 +60,64 @@ async fn header_names_are_case_insensitive_and_non_text_values_count_as_absent()
 }
 
 #[tokio::test]
+async fn body_limit_applies_to_a_chunked_body_without_content_length() {
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(echo).body_limit(32)).await;
+    // No Content-Length: the limit applies to the bytes that arrive.
+    let chunk = "x".repeat(40);
+    let chunked = format!(
+        "POST /invocations HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{SESSION}: s\r\n\
+         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{chunk}\r\n0\r\n\r\n",
+        chunk.len()
+    );
+    let response = server.raw(chunked.as_bytes()).await;
+    assert!(response.starts_with("HTTP/1.1 413") && response.contains("Request body is too large"), "{response}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn interrupted_upload_does_not_reach_the_handler() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let handler = move |payload: Value| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Ok::<_, BoxError>(payload) }
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+
+    // The client declares 100 bytes, sends 9 and closes.
+    let partial =
+        format!("POST /invocations HTTP/1.1\r\nHost: test\r\n{SESSION}: s\r\nContent-Length: 100\r\n\r\n{{\"n\":1}}  ");
+    server.raw(partial.as_bytes()).await;
+    assert_eq!(server.invoke(&[(SESSION, "s")], r#"{"n":2}"#).await, (StatusCode::OK, json!({ "n": 2 })));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.stop().await;
+}
+
+/// Two Accept fields mean the same as one field that lists both media types.
+#[tokio::test]
+async fn repeated_accept_fields_are_one_list() {
+    let handler = |_payload: Value| async { Ok::<_, BoxError>("text") };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+    // (Accept fields, content type, body)
+    let cases = [
+        (vec!["text/plain", "application/json"], "application/json", "\"text\""),
+        (vec!["application/json", "text/plain"], "application/json", "\"text\""),
+        (vec!["text/plain", "application/octet-stream"], "text/plain; charset=utf-8", "text"),
+    ];
+    for (accept, content_type, body) in cases {
+        let fields: String = accept.iter().map(|value| format!("Accept: {value}\r\n")).collect();
+        let request = format!(
+            "POST /invocations HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{SESSION}: s\r\n{fields}Content-Length: 2\r\n\r\n{{}}"
+        );
+        let response = server.raw(request.as_bytes()).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains(&format!("content-type: {content_type}\r\n")), "{accept:?}: {response}");
+        assert!(response.ends_with(&format!("\r\n\r\n{body}")), "{accept:?}: {response}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn shutdown_waits_for_an_in_flight_invocation() {
     let (entered_tx, mut entered) = mpsc::channel::<()>(1);
     let release = Arc::new(Notify::new());

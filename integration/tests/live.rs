@@ -9,16 +9,27 @@ use serde_json::{Value, json};
 
 const CUSTOM_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-custom-test";
 
-/// Invokes the agent in `session`. `custom` is sent in the custom header that the
-/// fixture runtime is configured to forward.
-async fn invoke(client: &Client, session: &str, custom: Option<&'static str>, payload: Value) -> Value {
+type InvokeError = aws_sdk_bedrockagentcore::error::SdkError<
+    aws_sdk_bedrockagentcore::operation::invoke_agent_runtime::InvokeAgentRuntimeError,
+    aws_sdk_bedrockagentcore::config::http::HttpResponse,
+>;
+
+/// Calls the agent in `session` and returns the content type and body of the reply.
+/// `custom` is sent in the custom header that the fixture runtime forwards.
+async fn call(
+    client: &Client,
+    session: &str,
+    accept: &str,
+    custom: Option<&'static str>,
+    payload: Value,
+) -> Result<(String, Vec<u8>), Box<InvokeError>> {
     let arn = required_env("AGENT_RUNTIME_ARN");
     let request = client
         .invoke_agent_runtime()
         .agent_runtime_arn(arn)
         .runtime_session_id(session)
         .content_type("application/json")
-        .accept("application/json")
+        .accept(accept)
         .payload(Blob::new(payload.to_string()))
         .customize()
         .mutate_request(move |request| {
@@ -26,12 +37,20 @@ async fn invoke(client: &Client, session: &str, custom: Option<&'static str>, pa
                 request.headers_mut().insert(CUSTOM_HEADER, custom);
             }
         });
-    let output = request.send().await.unwrap_or_else(|error| {
-        panic!("InvokeAgentRuntime failed: {}", aws_sdk_bedrockagentcore::error::DisplayErrorContext(error))
-    });
+    let output = request.send().await.map_err(Box::new)?;
     assert_eq!(output.status_code, Some(200));
     assert_eq!(output.runtime_session_id.as_deref(), Some(session));
-    let body = output.response.collect().await.unwrap().into_bytes();
+    let body = output.response.collect().await.unwrap().into_bytes().to_vec();
+    Ok((output.content_type, body))
+}
+
+/// Calls the agent and expects a JSON reply.
+async fn invoke(client: &Client, session: &str, custom: Option<&'static str>, payload: Value) -> Value {
+    let (content_type, body) =
+        call(client, session, "application/json", custom, payload).await.unwrap_or_else(|error| {
+            panic!("InvokeAgentRuntime failed: {}", aws_sdk_bedrockagentcore::error::DisplayErrorContext(*error))
+        });
+    assert_eq!(content_type, "application/json");
     serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}: {body:?}"))
 }
 
@@ -81,4 +100,58 @@ async fn one_session_keeps_each_request_separate() {
     check(a, Some("marker-a"), 3);
     check(b, Some("marker-b"), 4);
     check(none, None, 5);
+}
+
+/// AgentCore Runtime does not relay a container reply whose status is not 200. The
+/// caller gets HTTP 424 with the container status in the message.
+#[tokio::test]
+async fn container_statuses_other_than_200_reach_the_caller_as_runtime_client_error() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let session = new_session();
+    // (request, status that the agent replies with)
+    let cases = [
+        (json!({ "action": "status", "code": 422 }), 422),
+        (json!({ "action": "status", "code": 201 }), 201),
+        (json!({ "action": "fail" }), 500),
+        (json!({ "action": "panic" }), 500),
+        (json!({ "action": "not an action" }), 400),
+    ];
+    for (payload, status) in cases {
+        let error =
+            call(&client, &session, "application/json", None, payload.clone()).await.expect_err("expected an error");
+        let http_status = error.raw_response().map(|response| response.status().as_u16());
+        let service_error = error.into_service_error();
+        assert!(service_error.is_runtime_client_error(), "{payload}: {service_error:?}");
+        let message = service_error.to_string();
+        assert_eq!(http_status, Some(424), "{payload}: {message}");
+        assert!(message.contains(&format!("({status})")), "{payload}: {message}");
+    }
+    // The same session still works after the failures, including the panic.
+    assert_eq!(invoke(&client, &session, None, json!({ "n": 1 })).await["echo"], json!({ "n": 1 }));
+}
+
+#[tokio::test]
+async fn reply_encodings_and_raw_responses_pass_through() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let session = new_session();
+    // (action, Accept, content type, body)
+    let cases = [
+        ("text", "text/plain", "text/plain; charset=utf-8", "plain text reply"),
+        ("text", "application/json", "application/json", "\"plain text reply\""),
+        ("text", "application/octet-stream", "application/octet-stream", "\"plain text reply\""),
+        ("raw", "application/json", "application/x-agent-test", "raw reply"),
+    ];
+    for (action, accept, content_type, body) in cases {
+        let reply = call(&client, &session, accept, None, json!({ "action": action })).await.unwrap();
+        assert_eq!(reply, (content_type.to_owned(), body.as_bytes().to_vec()), "{action} with Accept {accept}");
+    }
+}
+
+/// The SDK default limit is 1 MiB. The test agent raises it.
+#[tokio::test]
+async fn payload_above_the_default_body_limit_is_accepted_when_the_limit_is_raised() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let size = 2 * 1024 * 1024;
+    let reply = invoke(&client, &new_session(), None, json!({ "action": "size", "data": "x".repeat(size) })).await;
+    assert_eq!(reply, json!({ "size": size }));
 }
