@@ -35,6 +35,7 @@ pub(crate) struct ScopedBody {
 }
 
 impl ScopedBody {
+    /// The body of an invocation response.
     pub(crate) fn wrap(
         inner: Body,
         ctx: Option<RequestContext>,
@@ -47,6 +48,15 @@ impl ScopedBody {
         // The server does not poll a body that is already at its end.
         body.log_if_ended();
         Body::new(body)
+    }
+
+    /// The body of a response of a customer route. It keeps the context in place
+    /// and logs nothing.
+    pub(crate) fn wrap_route(inner: Body, ctx: RequestContext) -> Body {
+        // `logged` is set from the start: the server reports no outcome for this route.
+        let (status, started) = (StatusCode::OK, Instant::now());
+        let span = Span::current();
+        Body::new(Self { inner: Some(inner), ctx: Some(ctx), span, status, started, stream_failed: None, logged: true })
     }
 
     fn scoped<R>(ctx: &Option<RequestContext>, span: &Span, f: impl FnOnce() -> R) -> R {
@@ -110,7 +120,7 @@ impl Logged {
 enum Outcome {
     Sent,
     Failed,
-    /// The client disconnected, or the server shut the connection down.
+    /// The client disconnected, or the server ended the connection at the shutdown deadline.
     Dropped,
 }
 
