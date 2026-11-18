@@ -1,3 +1,35 @@
 //! Amazon Bedrock AgentCore SDK for Rust.
 //!
-//! This crate is under development and has no public API yet.
+//! The [`runtime`] module hosts an agent on
+//! [AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agents-tools-runtime.html).
+//! It serves `POST /invocations` and `GET /ping` as the Runtime HTTP contract requires.
+//!
+//! ```no_run
+//! use bedrock_agentcore::{RequestContext, runtime::BedrockAgentCoreApp};
+//! use serde_json::{Value, json};
+//!
+//! async fn handle(payload: Value, ctx: RequestContext) -> Result<Value, std::convert::Infallible> {
+//!     Ok(json!({ "echo": payload, "session_id": ctx.session_id() }))
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), bedrock_agentcore::Error> {
+//!     BedrockAgentCoreApp::builder().invocation(handle).build()?.run().await
+//! }
+//! ```
+//!
+//! # Features
+//!
+//! - `runtime` (default): the HTTP server in [`runtime`]. Without it the crate has no
+//!   networking dependencies.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
+
+pub mod context;
+mod error;
+#[cfg(feature = "runtime")]
+pub mod runtime;
+
+pub use context::RequestContext;
+pub use error::{Error, ErrorKind};
