@@ -98,6 +98,25 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // A background job keeps the agent busy after its invocation returned. The ping
+    // time changes with the status and not between two pings of the same status.
+    let ping = || async { client.get(format!("{base}/ping")).send().await.unwrap().json::<Value>().await.unwrap() };
+    let job = client.post(format!("{base}/invocations")).header(SESSION, "s").body(r#"{"action":"job","seconds":2}"#);
+    assert!(job.send().await.unwrap().json::<Value>().await.unwrap()["mark"].is_string());
+    let busy = ping().await;
+    assert_eq!(busy["status"], "HealthyBusy");
+    assert_eq!(ping().await, busy);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let idle = loop {
+        let ping = ping().await;
+        if ping["status"] == "Healthy" {
+            break ping;
+        }
+        assert!(Instant::now() < deadline, "the agent is still busy 20 seconds after a 2 second job: {ping}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(idle["time_of_last_update"].as_u64() >= busy["time_of_last_update"].as_u64(), "{busy} then {idle}");
+
     // Docker sends SIGTERM, then SIGKILL after 20 seconds. Exit code 0 shows that
     // the server stopped by itself on SIGTERM.
     docker(&["stop", "--time", "20", id]);

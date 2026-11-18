@@ -9,6 +9,9 @@ use agentcore_integration_tests::required_env;
 use aws_sdk_bedrockagentcore::{Client, primitives::Blob};
 use serde_json::{Value, json};
 
+/// Longer than the idle timeout of the fixture runtime (60 seconds) and the time the
+/// service takes to act on it.
+const IDLE_WAIT_SECONDS: u64 = 150;
 const CUSTOM_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-custom-test";
 
 type InvokeError = aws_sdk_bedrockagentcore::error::SdkError<
@@ -291,4 +294,32 @@ async fn stream_whose_caller_disconnects_ends_and_leaves_no_source_behind() {
         assert!(Instant::now() < deadline, "a stream of 10 seconds still has a source after 60 seconds");
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// The fixture runtime ends a session that has been idle for 60 seconds. Two sessions
+/// wait that long without any invocation, because an invocation would itself keep a
+/// session active. The session whose agent tracks a background job must still be the
+/// same process afterwards. The session without a job is the control: it shows that
+/// the wait was long enough for the service to end an idle session.
+#[tokio::test]
+async fn background_job_keeps_its_session_beyond_the_idle_timeout() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let (busy, idle) = (new_session(), new_session());
+
+    let job = invoke(&client, &busy, None, json!({ "action": "job", "seconds": 600 })).await;
+    let control = invoke(&client, &idle, None, json!({ "action": "mark" })).await;
+    assert!(job["mark"].is_string() && control["mark"].is_string(), "{job} {control}");
+
+    tokio::time::sleep(Duration::from_secs(IDLE_WAIT_SECONDS)).await;
+
+    let (after_job, after_control) = tokio::join!(
+        invoke(&client, &busy, None, json!({ "action": "jobs" })),
+        invoke(&client, &idle, None, json!({ "action": "jobs" }))
+    );
+    assert_eq!(
+        after_control["mark"],
+        Value::Null,
+        "the idle control session was not replaced, so the wait proves nothing"
+    );
+    assert_eq!(after_job, json!({ "mark": job["mark"], "active": 1, "completed": 0 }));
 }

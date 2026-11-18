@@ -4,8 +4,11 @@
 //! AgentCore Runtime.
 
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bedrock_agentcore::{
@@ -38,6 +41,12 @@ enum Action {
     Stream,
     /// Reply with the number of streams that are still producing.
     Producers,
+    /// Mark this process, start a tracked background job of `seconds`, reply at once.
+    Job,
+    /// Mark this process and reply with the mark.
+    Mark,
+    /// Reply with the mark of this process and its background jobs.
+    Jobs,
     Fail,
     Panic,
 }
@@ -68,6 +77,17 @@ impl Drop for Producer {
     fn drop(&mut self) {
         PRODUCERS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// A value that identifies this process. It is created by the first `job` or `mark`
+/// invocation, not at startup: a process started from a snapshot would otherwise
+/// carry the same value as the process it replaces.
+static MARK: Mutex<Option<String>> = Mutex::new(None);
+static COMPLETED_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+fn mark() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
+    MARK.lock().unwrap().get_or_insert_with(|| format!("{}-{nanos}", std::process::id())).clone()
 }
 
 fn numbers(count: u64, delay: Duration, fail_at: Option<u64>) -> Response {
@@ -115,6 +135,23 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
             numbers(number("count").unwrap_or(3), delay, number("fail_at"))
         }
         Action::Producers => Response::json(json!({ "active": PRODUCERS.load(Ordering::SeqCst) })),
+        Action::Job => {
+            let seconds = field("seconds").and_then(Value::as_u64).ok_or("seconds must be a number")?;
+            // The guard moves into the job, so the agent stays busy for the job's lifetime.
+            let guard = ctx.tasks().track("test job");
+            tokio::spawn(context::scope(ctx.clone(), async move {
+                let _guard = guard;
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                COMPLETED_JOBS.fetch_add(1, Ordering::SeqCst);
+            }));
+            Response::json(json!({ "mark": mark() }))
+        }
+        Action::Mark => Response::json(json!({ "mark": mark() })),
+        Action::Jobs => Response::json(json!({
+            "mark": *MARK.lock().unwrap(),
+            "active": ctx.tasks().active_count(),
+            "completed": COMPLETED_JOBS.load(Ordering::SeqCst),
+        })),
         Action::Fail => return Err("deliberate failure".into()),
         Action::Panic => panic!("deliberate panic"),
     })

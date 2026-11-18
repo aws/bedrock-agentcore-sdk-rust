@@ -11,6 +11,9 @@
 set -euo pipefail
 
 PREFIX=rustsdk_ci_
+# The shortest idle timeout that the service accepts. The live tests wait for it
+# to end an idle session and check that a busy session outlasts it.
+IDLE_TIMEOUT_SECONDS=60
 # The one custom request header that the runtime forwards to the test agent.
 CUSTOM_HEADER=X-Amzn-Bedrock-AgentCore-Runtime-Custom-Test
 MANIFEST=${FIXTURE_MANIFEST:-fixture-manifest.json}
@@ -77,6 +80,7 @@ deploy() {
     --agent-runtime-artifact "containerConfiguration={containerUri=$ECR_REPOSITORY_URI@$digest}" \
     --role-arn "$RUNTIME_ROLE_ARN" \
     --network-configuration networkMode=PUBLIC \
+    --lifecycle-configuration "idleRuntimeSessionTimeout=$IDLE_TIMEOUT_SECONDS,maxLifetime=3600" \
     --request-header-configuration "requestHeaderAllowlist=[$CUSTOM_HEADER]" \
     --tags "repository=$FIXTURE_REPOSITORY,owner=$FIXTURE_OWNER,revision=$AGENT_REVISION,expires-at=$(( $(date +%s) + FIXTURE_TTL_SECONDS ))")
   id=$(jq -r .agentRuntimeId <<<"$created")
