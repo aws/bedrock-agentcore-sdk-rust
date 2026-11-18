@@ -1,3 +1,5 @@
 target
 **/target
 .git
+**/*.profraw
+**/__pycache__

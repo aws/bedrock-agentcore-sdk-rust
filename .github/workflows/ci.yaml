@@ -44,6 +44,23 @@ jobs:
           msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" test --all-targets --locked
+      - uses: astral-sh/setup-uv@v6
+      - name: Test coverage reporting
+        run: uv run --no-project python -m unittest discover -s scripts -p 'test_*.py'
+      - name: Install coverage tools
+        run: |
+          rustup component add llvm-tools-preview
+          cargo install cargo-llvm-cov --locked --version 0.9.1
+      - name: Collect unit coverage
+        run: just coverage-unit
+      - name: Collect local integration coverage
+        run: just coverage-local
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-local
+          path: target/coverage/*.info
+          if-no-files-found: error
 
   container:
     name: Container Test
@@ -55,14 +72,32 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
+      - uses: astral-sh/setup-uv@v6
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
       # The runner is x86. Emulation is needed to run the arm64 image, not to build it.
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
       - name: Build the arm64 agent image
-        run: just image
+        run: just image linux/arm64 1
+      - name: Save the matching coverage binary
+        run: uv run --no-project python scripts/coverage.py extract "$IMAGE"
       - name: Test the container
+        env:
+          AGENT_COVERAGE_DIR: ${{ github.workspace }}/target/coverage/profiles/integration-container
         run: just test-container
+      - name: Generate container coverage
+        if: always() && hashFiles('target/coverage/profiles/integration-container/*.profraw') != ''
+        run: just coverage-agent integration-container
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-container
+          path: |
+            target/coverage/integration-container.info
+            target/coverage/profiles/integration-container
+          if-no-files-found: error
       - name: Save the tested image
         run: |
           docker image inspect --format '{{.Id}}' "$IMAGE" | tee image-id
@@ -73,6 +108,8 @@ jobs:
           path: |
             image.tar
             image-id
+            target/coverage/agent
+            target/coverage/agent-build.json
           retention-days: 1
 
   live:
@@ -107,6 +144,9 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
+      - uses: astral-sh/setup-uv@v6
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
       - uses: actions/download-artifact@v4
         with:
           name: agent-image
@@ -135,7 +175,20 @@ jobs:
           echo "AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST")" >>"$GITHUB_ENV"
           exit "$built"
       - name: Test the deployed agent
+        env:
+          AGENT_COVERAGE_DIR: ${{ github.workspace }}/target/coverage/profiles/integration-live
         run: just test-live
+      - name: Generate live agent coverage
+        if: always() && hashFiles('target/coverage/profiles/integration-live/*.profraw') != ''
+        run: just coverage-agent integration-live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-live
+          path: |
+            target/coverage/integration-live.info
+            target/coverage/profiles/integration-live
+          if-no-files-found: error
       - name: Print agent logs
         if: failure()
         run: integration/fixture.sh logs
@@ -170,3 +223,105 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/statuses/$TESTED_SHA" -f state="$STATE" \
             -f context="Live Integration Test (reviewed dispatch)" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  coverage-report:
+    name: Coverage Report
+    if: always() && !cancelled()
+    needs: [build-and-test, container, live]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          path: target/coverage
+          merge-multiple: true
+      - name: Report SDK line coverage
+        if: always()
+        run: uv run --no-project python scripts/coverage.py summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sdk-coverage-report
+          path: |
+            target/coverage/*.info
+            target/coverage/summary.md
+          if-no-files-found: error
+      - name: Resolve the report's pull request
+        id: report-context
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            context=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TESTED_SHA/pulls" \
+              --jq "[.[] | select(.head.sha == \"$TESTED_SHA\" and .state == \"open\")][0] // {}")
+            PR_NUMBER=$(jq -r '.number // empty' <<<"$context")
+            PR_BRANCH=$(jq -r --arg fallback "$PR_BRANCH" '.head.ref // $fallback' <<<"$context")
+          fi
+          echo "pr=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "branch=$PR_BRANCH" >> "$GITHUB_OUTPUT"
+      - name: Upload unit coverage
+        if: always() && hashFiles('target/coverage/unit.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/unit.info
+          flags: unit
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true
+      - name: Upload local integration coverage
+        if: always() && hashFiles('target/coverage/integration-local.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/integration-local.info
+          flags: integration-local
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true
+      - name: Upload container integration coverage
+        if: always() && hashFiles('target/coverage/integration-container.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/integration-container.info
+          flags: integration-container
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true
+      - name: Upload live integration coverage
+        if: always() && hashFiles('target/coverage/integration-live.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/integration-live.info
+          flags: integration-live
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true

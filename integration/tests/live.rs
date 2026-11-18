@@ -19,6 +19,25 @@ type InvokeError = aws_sdk_bedrockagentcore::error::SdkError<
     aws_sdk_bedrockagentcore::config::http::HttpResponse,
 >;
 
+async fn collect_coverage(client: &Client, session: &str) {
+    if agentcore_integration_tests::coverage_dir().is_none() {
+        return;
+    }
+    let output = client
+        .invoke_agent_runtime()
+        .agent_runtime_arn(required_env("AGENT_RUNTIME_ARN"))
+        .runtime_session_id(session)
+        .content_type("application/json")
+        .accept("application/json")
+        .payload(Blob::new(br#"{"action":"coverage"}"#.to_vec()))
+        .send()
+        .await
+        .expect("could not collect coverage from the tested agent session");
+    let body = output.response.collect().await.unwrap().into_bytes();
+    let snapshot = serde_json::from_slice(&body).expect("the agent did not return a coverage snapshot");
+    agentcore_integration_tests::save_coverage(snapshot);
+}
+
 /// Calls the agent in `session` and returns the content type and body of the reply.
 /// `custom` is sent in the custom header that the fixture runtime forwards.
 async fn call(
@@ -42,10 +61,17 @@ async fn call(
                 request.headers_mut().insert(CUSTOM_HEADER, custom);
             }
         });
-    let output = request.send().await.map_err(Box::new)?;
+    let output = match request.send().await {
+        Ok(output) => output,
+        Err(error) => {
+            collect_coverage(client, session).await;
+            return Err(Box::new(error));
+        }
+    };
     assert_eq!(output.status_code, Some(200));
     assert_eq!(output.runtime_session_id.as_deref(), Some(session));
     let body = output.response.collect().await.unwrap().into_bytes().to_vec();
+    collect_coverage(client, session).await;
     Ok((output.content_type, body))
 }
 
@@ -64,6 +90,8 @@ async fn invoke(client: &Client, session: &str, custom: Option<&'static str>, pa
 struct Events {
     body: aws_sdk_bedrockagentcore::primitives::ByteStream,
     buffer: Vec<u8>,
+    client: Client,
+    session: String,
 }
 
 impl Events {
@@ -84,7 +112,7 @@ impl Events {
                 panic!("InvokeAgentRuntime failed: {}", aws_sdk_bedrockagentcore::error::DisplayErrorContext(error))
             });
         assert!(output.content_type.starts_with("text/event-stream"), "{}", output.content_type);
-        Self { body: output.response, buffer: Vec::new() }
+        Self { body: output.response, buffer: Vec::new(), client: client.clone(), session: session.to_owned() }
     }
 
     /// The next record without its final blank line, or `None` at the end of the stream.
@@ -99,6 +127,7 @@ impl Events {
                 Some(bytes) => self.buffer.extend_from_slice(&bytes.unwrap()),
                 None => {
                     assert!(self.buffer.is_empty(), "the stream ended inside a record: {:?}", self.buffer);
+                    collect_coverage(&self.client, &self.session).await;
                     return None;
                 }
             }

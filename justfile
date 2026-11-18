@@ -1,5 +1,6 @@
 image := "agentcore-rust-sdk-test-agent:local"
 revision := `git rev-parse HEAD`
+rust_version := `rustc --version | cut -d' ' -f2`
 
 build:
     cargo build --all-targets --locked
@@ -21,9 +22,26 @@ check:
     cargo clippy --all-targets --all-features --locked --manifest-path integration/Cargo.toml -- -D warnings
 
 # Build the test agent image. AgentCore Runtime needs linux/arm64.
-image platform="linux/arm64":
+image platform="linux/arm64" coverage="0":
     docker buildx build --file integration/Dockerfile --platform {{platform}} \
-        --build-arg AGENT_REVISION={{revision}} --tag {{image}} --load .
+        --build-arg AGENT_REVISION={{revision}} --build-arg RUST_VERSION={{rust_version}} \
+        --build-arg COVERAGE={{coverage}} --tag {{image}} --load .
+
+coverage-unit:
+    mkdir -p target/coverage
+    cargo llvm-cov --locked --lib --lcov --output-path target/coverage/unit.info
+    uv run --no-project python scripts/coverage.py normalize unit
+
+coverage-local:
+    mkdir -p target/coverage
+    cargo llvm-cov --locked --test contract --test logging --lcov --output-path target/coverage/integration-local.info
+    uv run --no-project python scripts/coverage.py normalize integration-local
+
+coverage-agent layer:
+    uv run --no-project python scripts/coverage.py agent {{layer}}
+
+coverage-summary:
+    uv run --no-project python scripts/coverage.py summary
 
 # Run the image with Docker and test it over HTTP.
 test-container:

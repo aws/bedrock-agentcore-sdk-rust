@@ -32,6 +32,8 @@ just check
 
 [integration/README.md](integration/README.md) describes the socket, container and live tests.
 
+Coverage reports for unit tests, local HTTP tests, Docker, and deployed AgentCore tests are described in [Coverage and Codecov](docs/coverage.md).
+
 ## Security
 
 See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.

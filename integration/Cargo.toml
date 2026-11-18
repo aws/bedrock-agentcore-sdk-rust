@@ -39,3 +39,6 @@ required-features = ["live"]
 # does not count as a use by the package.
 [lints.cargo]
 unused_dependencies = "allow"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
