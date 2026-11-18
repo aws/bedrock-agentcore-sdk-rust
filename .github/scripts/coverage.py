@@ -3,12 +3,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "target" / "coverage"
 LAYERS = ("unit", "integration-local", "integration-container", "integration-live")
 
@@ -21,61 +20,23 @@ def revision():
     return os.environ.get("TESTED_SHA") or run("git", "-C", str(ROOT), "rev-parse", "HEAD")
 
 
-def sdk_path(filename):
-    for prefix in (str(ROOT) + "/", "/src/"):
-        if filename.startswith(prefix):
-            filename = filename[len(prefix):]
-            break
-    filename = filename.removeprefix("./")
-    path = Path(filename)
-    if not filename.startswith("src/") or ".." in path.parts:
-        return None
-    if path.name == "tests.rs" or "tests" in path.parts:
-        return None
-    if not (ROOT / path).is_file():
-        raise ValueError(f"Coverage source does not exist: {filename}")
-    return filename
+def grcov(paths, output_type, *options):
+    result = subprocess.run([
+        "grcov", *map(str, paths), "--source-dir", str(ROOT), "--prefix-dir", "/src",
+        "--keep-only", "src/*", "--ignore", "src/**/tests.rs", "--ignore-not-existing",
+        "--output-types", output_type, *options,
+    ], check=True, capture_output=True, text=True)
+    # grcov can return exit code zero after LLVM reports an error.
+    if result.stderr.strip():
+        raise ValueError(result.stderr.strip())
+    return result.stdout.strip()
 
 
-def normalize(text):
-    records = []
-    for record in re.split(r"(?m)^end_of_record\r?$", text):
-        lines = record.strip().splitlines()
-        sources = [line[3:] for line in lines if line.startswith("SF:")]
-        if not sources:
-            if any(line.startswith("DA:") for line in lines):
-                raise ValueError("Coverage lines have no source file")
-            continue
-        if len(sources) != 1:
-            raise ValueError("Coverage record has multiple source files")
-        source = sdk_path(sources[0])
-        if source is not None:
-            lines = [f"SF:{source}" if line.startswith("SF:") else line for line in lines]
-            records.append("\n".join(lines) + "\nend_of_record\n")
-    result = "".join(records)
-    if not line_hits(result):
+def totals(paths):
+    report = json.loads(grcov(paths, "covdir"))
+    if report["linesTotal"] == 0:
         raise ValueError("The report contains no SDK line coverage")
-    return result
-
-
-def line_hits(text):
-    hits = {}
-    source = None
-    for line in text.splitlines():
-        if line.startswith("SF:"):
-            source = line[3:]
-        elif line.startswith("DA:"):
-            if source is None:
-                raise ValueError("Coverage lines have no source file")
-            number, count, *_ = line[3:].split(",")
-            number, count = int(number), int(count)
-            if number < 1 or count < 0:
-                raise ValueError("Invalid coverage line or count")
-            key = (source, number)
-            hits[key] = max(hits.get(key, 0), count)
-        elif line == "end_of_record":
-            source = None
-    return hits
+    return report
 
 
 def extract(image):
@@ -114,28 +75,25 @@ def agent(layer):
     profiles = sorted((OUTPUT / "profiles" / layer).glob("*.profraw"))
     if not profiles or any(path.stat().st_size == 0 for path in profiles):
         raise ValueError(f"Missing or empty agent profiles for {layer}")
-    merged = OUTPUT / f"{layer}.profdata"
-    subprocess.run(
-        [str(tools / "llvm-profdata"), "merge", "-sparse", *map(str, profiles), "-o", str(merged)],
-        check=True,
-    )
-    report = run(
-        str(tools / "llvm-cov"), "export", str(binary), "-format=lcov", f"-instr-profile={merged}",
-    )
-    (OUTPUT / f"{layer}.info").write_text(normalize(report))
+    report = grcov(profiles, "lcov", "--binary-path", str(binary), "--llvm-path", str(tools), "--llvm")
+    path = OUTPUT / f"{layer}.info"
+    path.write_text(report)
+    totals([path])
     print(f"Generated {layer}.info from {len(profiles)} agent profiles")
 
 
 def normalize_file(layer):
     path = OUTPUT / f"{layer}.info"
-    path.write_text(normalize(path.read_text()))
+    report = grcov([path], "lcov")
+    path.write_text(report)
+    totals([path])
 
 
 def summary():
     rows = ["## SDK line coverage", "", f"Tested commit: `{revision()}`", "",
             "| Suite | Covered lines | Measured lines | Coverage |",
             "| --- | ---: | ---: | ---: |"]
-    combined = {}
+    available = []
     missing = []
     for layer in LAYERS:
         path = OUTPUT / f"{layer}.info"
@@ -143,18 +101,18 @@ def summary():
             missing.append(layer)
             rows.append(f"| {layer} | missing | missing | missing |")
             continue
-        text = normalize(path.read_text())
-        path.write_text(text)
-        hits = line_hits(text)
-        covered = sum(value > 0 for value in hits.values())
-        rows.append(f"| {layer} | {covered} | {len(hits)} | {covered / len(hits):.2%} |")
-        for key, count in hits.items():
-            combined[key] = max(combined.get(key, 0), count)
-    if combined:
-        covered = sum(value > 0 for value in combined.values())
-        rows.append(f"| Combined available reports | {covered} | {len(combined)} | {covered / len(combined):.2%} |")
+        report = totals([path])
+        rows.append(f"| {layer} | {report['linesCovered']} | {report['linesTotal']} | {report['coveragePercent']:.2f}% |")
+        available.append(path)
+    if available:
+        report = totals(available)
+        rows.append(f"| Combined available reports | {report['linesCovered']} | {report['linesTotal']} | {report['coveragePercent']:.2f}% |")
+        (OUTPUT / "files.md").write_text(grcov(available, "markdown"))
     rows.extend(["", "Coverage counts each SDK source line once per report. Missing reports are not zero coverage.",
                  "Container and live reports measure the agent binary, not the test driver.", ""])
+    if available:
+        rows.extend(["<details><summary>Combined coverage by file</summary>", "",
+                     (OUTPUT / "files.md").read_text(), "", "</details>", ""])
     OUTPUT.mkdir(parents=True, exist_ok=True)
     markdown = "\n".join(rows)
     (OUTPUT / "summary.md").write_text(markdown)

@@ -30,18 +30,18 @@ image platform="linux/arm64" coverage="0":
 coverage-unit:
     mkdir -p target/coverage
     cargo llvm-cov --locked --lib --lcov --output-path target/coverage/unit.info
-    uv run --no-project python scripts/coverage.py normalize unit
+    uv run --no-project python .github/scripts/coverage.py normalize unit
 
 coverage-local:
     mkdir -p target/coverage
     cargo llvm-cov --locked --test contract --test logging --lcov --output-path target/coverage/integration-local.info
-    uv run --no-project python scripts/coverage.py normalize integration-local
+    uv run --no-project python .github/scripts/coverage.py normalize integration-local
 
 coverage-agent layer:
-    uv run --no-project python scripts/coverage.py agent {{layer}}
+    uv run --no-project python .github/scripts/coverage.py agent {{layer}}
 
 coverage-summary:
-    uv run --no-project python scripts/coverage.py summary
+    uv run --no-project python .github/scripts/coverage.py summary
 
 # Run the image with Docker and test it over HTTP.
 test-container:

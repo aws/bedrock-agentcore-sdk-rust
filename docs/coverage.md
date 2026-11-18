@@ -11,6 +11,8 @@ Every pull request and push to `main` runs four coverage suites. The Coverage Re
 
 The combined result counts each source line once. Once enabled, Codecov also shows each flag separately, coverage of changed lines, and PR comparisons. Thresholds start as informational while the project establishes a baseline. Missing expected reports fail the reporting job. Codecov upload failures also fail it when uploads are enabled.
 
+Reports use [grcov](https://github.com/mozilla/grcov) for LLVM profile processing, LCOV parsing, path filtering, aggregation, and per-file Markdown. The small adapter under `.github/scripts` checks agent artifact provenance and formats the four-suite table. It does not implement a coverage parser.
+
 ## Onboard the repository
 
 The initial setup defers Codecov onboarding until this repository becomes public. Changing repository visibility does not enable uploads automatically.
@@ -32,6 +34,7 @@ Install the coverage tools once:
 ```sh
 rustup component add llvm-tools-preview
 cargo install cargo-llvm-cov --locked --version 0.9.1
+cargo install grcov --locked --version 0.10.8
 ```
 
 Run `just coverage-unit` or `just coverage-local`. Reports are written to `target/coverage`. Each recipe starts a fresh coverage collection so the local integration flag cannot contain unit execution.
@@ -46,15 +49,15 @@ Live tests request cumulative LLVM snapshots from the same sessions they exercis
 
 The coverage request itself executes SDK routing and response code. Live coverage therefore includes those collection invocations. It does not capture execution after the last snapshot, such as final process teardown, and it cannot retrieve profiles from a process that has already been destroyed. Container exit profiles cover the process shutdown behavior separately. Repeated cumulative snapshots preserve line coverage but are not a source of precise invocation counts.
 
-The image's exact agent binary and compiler metadata accompany the artifact used for deployment. `scripts/coverage.py` checks the revision, binary hash, Rust release, and LLVM version before merging profiles and exporting LCOV. Reports include SDK source files and exclude the agent, test drivers, dependencies, and dedicated test source files. Inline test modules in other SDK source files can still contribute to unit coverage.
+The image's exact agent binary and compiler metadata accompany the artifact used for deployment. `.github/scripts/coverage.py` checks the revision, binary hash, Rust release, and LLVM version before asking grcov to merge profiles and export LCOV. Reports include SDK source files and exclude the agent, test drivers, dependencies, and dedicated test source files. Inline test modules in other SDK source files can still contribute to unit coverage.
 
 To produce an agent report manually after the corresponding tests have saved profiles:
 
 ```sh
-uv run --no-project python scripts/coverage.py extract agentcore-rust-sdk-test-agent:local
+uv run --no-project python .github/scripts/coverage.py extract agentcore-rust-sdk-test-agent:local
 just coverage-agent integration-container
 just coverage-agent integration-live
 just coverage-summary
 ```
 
-Set `AGENT_COVERAGE_DIR` to `target/coverage/profiles/integration-container` or `target/coverage/profiles/integration-live` when running the associated tests. Use the same compiler and tested commit for collection and reporting. The profile collection adds invocations around the live scenarios but leaves the idle-lifetime test's waiting interval free of requests.
+Set `AGENT_COVERAGE_DIR` to the absolute path of `target/coverage/profiles/integration-container` or `target/coverage/profiles/integration-live` under the repository when running the associated tests. Use the same compiler and tested commit for collection and reporting. The profile collection adds invocations around the live scenarios but leaves the idle-lifetime test's waiting interval free of requests.
