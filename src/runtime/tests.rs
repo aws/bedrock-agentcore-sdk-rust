@@ -1,7 +1,10 @@
 //! Behavior of the routes, driven in process without a socket.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,9 +13,10 @@ use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, Request, StatusCode, header::CONTENT_TYPE},
 };
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, mpsc};
 use tower::ServiceExt;
 
 use super::{BedrockAgentCoreApp, Builder, Response};
@@ -465,6 +469,264 @@ async fn panic_while_formatting_the_handler_error_is_a_sanitized_500() {
     assert_eq!(reply, (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": "Internal error" })));
 }
 
+type Frames = futures_util::stream::BoxStream<'static, Result<Bytes, axum::Error>>;
+
+impl App {
+    /// Starts a streaming invocation and returns the body, one frame for each event.
+    async fn stream(&self, session: &str) -> Frames {
+        let headers = [(SESSION, session), ("accept", "application/json, text/event-stream")];
+        let response = self.send("POST", "/invocations", &headers, "{}").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        Box::pin(response.into_body().into_data_stream())
+    }
+}
+
+/// The next event of a streaming reply, or `None` at its end.
+async fn next_event(frames: &mut Frames) -> Option<String> {
+    let frame = tokio::time::timeout(Duration::from_secs(10), frames.next()).await.expect("no event arrived");
+    frame.map(|bytes| String::from_utf8(bytes.unwrap().to_vec()).unwrap())
+}
+
+type Sender<T> = mpsc::UnboundedSender<Result<T, BoxError>>;
+type Handled = std::future::Ready<Result<Response, BoxError>>;
+
+/// A handler whose stream yields what the test sends. The stream is not `Unpin`.
+fn channel_handler<T>() -> (Sender<T>, impl Fn(Value) -> Handled + Clone + Send + Sync + 'static)
+where
+    T: serde::Serialize + Send + 'static,
+{
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let receiver = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let handler = move |_payload: Value| {
+        let receiver = receiver.lock().unwrap().take().expect("one invocation for each channel");
+        let items =
+            stream::unfold(receiver, |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) });
+        std::future::ready(Ok(Response::stream(items)))
+    };
+    (sender, handler)
+}
+
+#[tokio::test]
+async fn stream_events_arrive_one_at_a_time_as_json_data() {
+    let (sender, handler) = channel_handler::<Value>();
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+    let mut frames = app.stream("s").await;
+
+    // Each event is read before the source yields the next item.
+    let cases = [
+        (json!({ "n": 1 }), "data: {\"n\":1}\n\n"),
+        // Text cannot start a new event: a line break is escaped inside the JSON string.
+        (json!("line 1\n\nevent: error"), "data: \"line 1\\n\\nevent: error\"\n\n"),
+        // Field names of the item have no meaning for the event.
+        (json!({ "data": "x", "event": "y" }), "data: {\"data\":\"x\",\"event\":\"y\"}\n\n"),
+        (Value::Null, "data: null\n\n"),
+    ];
+    for (item, event) in cases {
+        sender.send(Ok(item)).unwrap();
+        assert_eq!(next_event(&mut frames).await.as_deref(), Some(event));
+    }
+    drop(sender);
+    assert_eq!(next_event(&mut frames).await, None);
+}
+
+/// Records the ambient session when it is dropped.
+struct ReportOnDrop(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Drop for ReportOnDrop {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push(ambient_session());
+    }
+}
+
+#[tokio::test]
+async fn stream_without_event_stream_accept_is_406_and_is_dropped_unpolled_within_the_context() {
+    let polled = Arc::new(AtomicBool::new(false));
+    let dropped_in = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (flag, report) = (polled.clone(), dropped_in.clone());
+    let handler = move |_payload: Value| {
+        let (flag, on_drop) = (flag.clone(), ReportOnDrop(report.clone()));
+        let items = stream::poll_fn(move |_| {
+            let _held = &on_drop;
+            flag.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(None::<Result<Value, BoxError>>)
+        });
+        std::future::ready(Ok::<_, BoxError>(Response::stream(items)))
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+    let not_acceptable = json!({ "error": "Streaming response requires Accept: text/event-stream header. \
+        Please include this header in your request to receive streaming data." });
+
+    let refused = [None, Some("application/json"), Some("*/*"), Some("text/*"), Some("text/event-stream;q=0")];
+    for accept in refused {
+        let mut headers = vec![(SESSION, "refused-session")];
+        headers.extend(accept.map(|accept| ("accept", accept)));
+        assert_eq!(
+            app.invoke(&headers, "{}").await,
+            (StatusCode::NOT_ACCEPTABLE, not_acceptable.clone()),
+            "{accept:?}"
+        );
+    }
+    assert!(!polled.load(Ordering::SeqCst));
+    // The server dropped each stream while the request context was still in place.
+    assert_eq!(*dropped_in.lock().unwrap(), ["refused-session"; 5]);
+}
+
+/// An item that fails to serialize when it is `Broken` and whose serializer panics
+/// when it is `Panics`.
+enum Item {
+    Good(u8),
+    Broken,
+    Panics,
+}
+
+impl serde::Serialize for Item {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Good(n) => serializer.serialize_u8(*n),
+            Self::Broken => Err(serde::ser::Error::custom("SECRET serializer detail")),
+            Self::Panics => panic!("SECRET serializer panic"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn stream_failure_sends_one_error_event_and_ends_the_stream() {
+    // (items before the failure, the failure, text of the error event)
+    type Failure = fn() -> Result<Item, BoxError>;
+    let cases: [(u8, Failure, &str); 5] = [
+        (0, || Err("the model stopped".into()), "the model stopped"),
+        (2, || Err("the model stopped".into()), "the model stopped"),
+        (1, || Ok(Item::Broken), "Failed to serialize response"),
+        (1, || Ok(Item::Panics), "Internal error"),
+        (1, || panic!("SECRET panic detail"), "Internal error"),
+    ];
+    for (good, failure, error) in cases {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let on_drop = DropFlag(dropped.clone());
+        let handler = move |_payload: Value| {
+            let state = (0u8, DropFlag(on_drop.0.clone()));
+            let items = stream::unfold(state, move |(sent, on_drop)| async move {
+                // The stream never ends by itself: only the failure can end it.
+                let item = if sent < good { Ok(Item::Good(sent)) } else { failure() };
+                Some((item, (sent + 1, on_drop)))
+            });
+            std::future::ready(Ok::<_, BoxError>(Response::stream(items)))
+        };
+        let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+        let mut frames = app.stream("s").await;
+
+        for n in 0..good {
+            assert_eq!(next_event(&mut frames).await, Some(format!("data: {n}\n\n")), "{error}");
+        }
+        let last = format!("event: error\ndata: {{\"error\":\"{error}\"}}\n\n");
+        assert_eq!(next_event(&mut frames).await, Some(last), "{error}");
+        assert_eq!(next_event(&mut frames).await, None, "{error}");
+        assert!(dropped.load(Ordering::SeqCst), "the source was not dropped after: {error}");
+    }
+}
+
+/// A stream that ends at once and panics when it is dropped.
+struct PanicsOnDrop;
+
+impl futures_util::Stream for PanicsOnDrop {
+    type Item = Result<Value, BoxError>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(None)
+    }
+}
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("SECRET destructor panic");
+    }
+}
+
+/// The 406 reply drops the stream. A destructor that panics there must not replace the reply.
+#[tokio::test]
+async fn refused_stream_whose_destructor_panics_still_gets_the_406() {
+    let handler = |_payload: Value| async { Ok::<_, BoxError>(Response::stream(PanicsOnDrop)) };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+    let (status, reply) = app.invoke(&[(SESSION, "s"), ("accept", "application/json")], "{}").await;
+    assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+    assert!(reply["error"].as_str().unwrap().starts_with("Streaming response requires"), "{reply}");
+}
+
+#[tokio::test]
+async fn panic_in_the_destructor_of_an_ended_stream_sends_the_error_event() {
+    let handler = |_payload: Value| async { Ok::<_, BoxError>(Response::stream(PanicsOnDrop)) };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+    let mut frames = app.stream("s").await;
+    let error = "event: error\ndata: {\"error\":\"Internal error\"}\n\n";
+    assert_eq!(next_event(&mut frames).await.as_deref(), Some(error));
+    assert_eq!(next_event(&mut frames).await, None);
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn quiet_stream_gets_heartbeat_comments_and_an_empty_stream_just_ends() {
+    let (sender, handler) = channel_handler::<Value>();
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler).stream_heartbeat(Duration::from_millis(20)));
+    let mut frames = app.stream("s").await;
+
+    // Nothing is sent, so the next two frames can only be heartbeats.
+    for _ in 0..2 {
+        assert_eq!(next_event(&mut frames).await.as_deref(), Some(":\n\n"));
+    }
+    sender.send(Ok(json!(1))).unwrap();
+    let mut events = Vec::new();
+    while events.last().map(String::as_str) != Some("data: 1\n\n") {
+        events.push(next_event(&mut frames).await.expect("the stream ended before the item"));
+    }
+    assert!(events[..events.len() - 1].iter().all(|event| event == ":\n\n"), "{events:?}");
+
+    let empty =
+        |_payload: Value| async { Ok::<_, BoxError>(Response::stream(stream::empty::<Result<Value, BoxError>>())) };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(empty));
+    assert_eq!(next_event(&mut app.stream("s").await).await, None);
+}
+
+/// Two streams are read in turns. Each item reports the session that is ambient while
+/// the server polls its stream, and each source reports it once more when it is dropped.
+#[tokio::test]
+async fn interleaved_streams_keep_their_context_while_polled_and_when_dropped() {
+    let dropped_in = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let report = dropped_in.clone();
+    let (ticks, _) = tokio::sync::broadcast::channel::<()>(8);
+    let subscribe = ticks.clone();
+    let handler = move |_payload: Value| {
+        let state = (subscribe.subscribe(), ReportOnDrop(report.clone()));
+        let items = stream::unfold(state, |(mut ticks, on_drop)| async move {
+            ticks.recv().await.ok()?;
+            Some((Ok::<_, BoxError>(ambient_session()), (ticks, on_drop)))
+        });
+        std::future::ready(Ok::<_, BoxError>(Response::stream(items)))
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler));
+    let (mut a, mut b) = (app.stream("session-a").await, app.stream("session-b").await);
+
+    for _ in 0..2 {
+        ticks.send(()).unwrap();
+        assert_eq!(next_event(&mut a).await.as_deref(), Some("data: \"session-a\"\n\n"));
+        assert_eq!(next_event(&mut b).await.as_deref(), Some("data: \"session-b\"\n\n"));
+    }
+    // The client goes away while each source waits for its next item.
+    drop(a);
+    drop(b);
+    assert_eq!(*dropped_in.lock().unwrap(), ["session-a", "session-b"]);
+}
+
 #[tokio::test]
 async fn panic_is_a_sanitized_500_and_the_server_keeps_working() {
     let app = App::new(BedrockAgentCoreApp::builder().invocation(replies));
@@ -545,7 +807,11 @@ async fn idle_ping_is_healthy_with_a_stable_timestamp() {
 }
 
 #[test]
-fn build_requires_an_invocation_handler() {
-    let error = BedrockAgentCoreApp::builder().build().unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidConfig);
+fn build_rejects_incomplete_or_invalid_configuration() {
+    let no_handler = BedrockAgentCoreApp::builder();
+    let zero_heartbeat = BedrockAgentCoreApp::builder().invocation(echo).stream_heartbeat(Duration::ZERO);
+    for builder in [no_handler, zero_heartbeat] {
+        let description = format!("{builder:?}");
+        assert_eq!(builder.build().unwrap_err().kind(), ErrorKind::InvalidConfig, "{description}");
+    }
 }

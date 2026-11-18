@@ -61,6 +61,8 @@ name = "bedrock-agentcore"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "serde",

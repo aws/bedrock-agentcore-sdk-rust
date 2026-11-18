@@ -1,13 +1,34 @@
-use std::fmt;
+use std::{
+    convert::Infallible,
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     body::Body,
     http::{self, StatusCode, header},
-    response::IntoResponse,
+    response::{
+        IntoResponse,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures_core::Stream;
 use serde::Serialize;
 
-use super::invocations::error_response;
+use super::{handler::BoxError, invocations::error_response};
+
+pub(crate) const DEFAULT_STREAM_HEARTBEAT: Duration = Duration::from_secs(30);
+const STREAM_NOT_ACCEPTED: &str = "Streaming response requires Accept: text/event-stream header. \
+     Please include this header in your request to receive streaming data.";
+
+type Events = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 
 /// The reply of an invocation handler.
 ///
@@ -33,6 +54,12 @@ use super::invocations::error_response;
 /// values and parameters have no effect. Media types match without regard to case,
 /// and several `Accept` fields count as one list.
 ///
+/// # Streaming
+///
+/// [`stream`](Self::stream) sends Server-Sent Events. The request must allow
+/// `text/event-stream` in its `Accept` header, otherwise the client receives `406`.
+/// See [`stream`](Self::stream) for the event format and the error rules.
+///
 /// # Status codes behind AgentCore Runtime
 ///
 /// A direct HTTP caller receives the status and body that the agent sends. A caller of
@@ -42,7 +69,8 @@ use super::invocations::error_response;
 /// `200` for a reply that the API caller must receive, and put the outcome in the body.
 ///
 /// `Response` also implements axum's [`IntoResponse`]. Returned from a route that is
-/// not the invocation route, a value is always encoded as JSON.
+/// not the invocation route, a value is always encoded as JSON and a stream is always
+/// sent.
 pub struct Response {
     kind: Kind,
 }
@@ -50,6 +78,7 @@ pub struct Response {
 enum Kind {
     Value { status: StatusCode, json: Result<Vec<u8>, serde_json::Error> },
     Http(Box<http::Response<Body>>),
+    Stream(Events, StreamFailed),
 }
 
 impl Response {
@@ -76,16 +105,82 @@ impl Response {
         Self { kind: Kind::Http(Box::new(response)) }
     }
 
-    pub(crate) fn into_http(self, accept: &str) -> axum::response::Response {
+    /// A stream of Server-Sent Events. Each item is sent as soon as the stream yields
+    /// it, as one event whose data is the JSON encoding of the item:
+    ///
+    /// ```text
+    /// data: {"text":"hello"}
+    /// ```
+    ///
+    /// The stream runs after the handler has returned, so it must own what it uses.
+    /// The request context stays available through
+    /// [`context::current`](crate::context::current) while the stream runs.
+    ///
+    /// When the connection to the agent closes, the server drops the stream. Behind
+    /// AgentCore Runtime that connection belongs to the service, not to the caller of
+    /// `InvokeAgentRuntime`. In tests against the service, a caller that disconnected
+    /// did not close it: the service read the stream to its end. Do not rely on a
+    /// caller's disconnect to stop work in a deployed agent.
+    ///
+    /// # Errors in the stream
+    ///
+    /// The response status is already `200` when the stream starts. An `Err` item ends
+    /// the stream with one last event, and the server logs the invocation as failed:
+    ///
+    /// ```text
+    /// event: error
+    /// data: {"error":"<Display text of the error>"}
+    /// ```
+    ///
+    /// An item that fails to serialize ends it the same way with the text
+    /// `Failed to serialize response`. So does an unwinding panic in the stream, in the
+    /// serializer of an item, in the conversion of an error or in the destructors of a
+    /// stream that has ended, with the text `Internal error`.
+    /// To reply with a JSON `500` instead, return `Err` from the handler before it
+    /// creates the stream.
+    ///
+    /// # Quiet streams
+    ///
+    /// While the stream yields nothing, the server sends an SSE comment line every 30
+    /// seconds so that proxies keep the connection open. Change the interval with
+    /// [`Builder::stream_heartbeat`](super::Builder::stream_heartbeat). Clients ignore
+    /// comment lines.
+    pub fn stream<S, T, E>(stream: S) -> Self
+    where
+        S: Stream<Item = Result<T, E>> + Send + 'static,
+        T: Serialize,
+        E: Into<BoxError>,
+    {
+        let failed = StreamFailed::default();
+        Self { kind: Kind::Stream(Box::pin(EventStream(Some(Box::pin(stream)), failed.clone())), failed) }
+    }
+
+    /// `accept` is `None` on routes other than the invocation route, where the reply
+    /// is not negotiated.
+    pub(crate) fn into_http(self, accept: Option<&str>, heartbeat: Duration) -> axum::response::Response {
         let (status, json) = match self.kind {
             Kind::Http(response) => return *response,
+            Kind::Stream(events, failed) => {
+                // Only the media range itself counts. A wildcard does not ask for a stream.
+                let asks_for_stream = |accept: &str| {
+                    media_ranges(accept).iter().any(|(media, allowed)| *allowed && media == "text/event-stream")
+                };
+                if accept.is_some_and(|accept| !asks_for_stream(accept)) {
+                    // Dropping the stream runs the handler's destructors, which can panic.
+                    let _ = catch_unwind(AssertUnwindSafe(|| drop(events)));
+                    return error_response(StatusCode::NOT_ACCEPTABLE, STREAM_NOT_ACCEPTED, None);
+                }
+                let mut response = Sse::new(events).keep_alive(KeepAlive::new().interval(heartbeat)).into_response();
+                response.extensions_mut().insert(failed);
+                return response;
+            }
             Kind::Value { status, json: Ok(json) } => (status, json),
             Kind::Value { json: Err(error), .. } => {
                 tracing::error!(%error, "failed to serialize the invocation response");
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to serialize response", None);
             }
         };
-        let (content_type, body) = match negotiate(accept) {
+        let (content_type, body) = match negotiate(accept.unwrap_or_default()) {
             Encoding::Json => ("application/json", json),
             Encoding::Binary => ("application/octet-stream", json),
             // A JSON string is sent without its quotes and escapes.
@@ -103,7 +198,7 @@ impl Response {
 
 impl IntoResponse for Response {
     fn into_response(self) -> axum::response::Response {
-        self.into_http("")
+        self.into_http(None, DEFAULT_STREAM_HEARTBEAT)
     }
 }
 
@@ -160,9 +255,81 @@ fn negotiate(accept: &str) -> Encoding {
     }
 }
 
+/// Turns the items of a handler's stream into SSE events. An error, a failed
+/// serialization or a panic becomes one last `error` event, then the stream ends.
+struct EventStream<S>(Option<Pin<Box<S>>>, StreamFailed);
+
+/// Set when a stream has ended with the error event. The response status is 200 by
+/// then, so the outcome log reads this flag to report the invocation as failed.
+#[derive(Clone, Default)]
+pub(crate) struct StreamFailed(Arc<AtomicBool>);
+
+impl StreamFailed {
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What one poll of the handler's stream produced.
+enum Step {
+    Pending,
+    End,
+    Data(String),
+    Failure(String),
+}
+
+impl<S> EventStream<S> {
+    /// Dropping the stream runs the handler's destructors. Returns whether one panicked.
+    fn drop_stream(&mut self) -> bool {
+        let stream = self.0.take();
+        catch_unwind(AssertUnwindSafe(|| drop(stream))).is_err()
+    }
+}
+
+impl<S, T, E> Stream for EventStream<S>
+where
+    S: Stream<Item = Result<T, E>>,
+    T: Serialize,
+    E: Into<BoxError>,
+{
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(stream) = self.0.as_mut() else { return Poll::Ready(None) };
+        // The handler's code runs in three places here: the poll of its stream, the
+        // serializer of an item and the conversion of an error. A panic in any of
+        // them ends the stream with the error event.
+        let step = catch_unwind(AssertUnwindSafe(|| match stream.as_mut().poll_next(cx) {
+            Poll::Pending => Step::Pending,
+            Poll::Ready(None) => Step::End,
+            Poll::Ready(Some(Ok(item))) => match serde_json::to_string(&item) {
+                Ok(json) => Step::Data(json),
+                Err(_) => Step::Failure("Failed to serialize response".to_owned()),
+            },
+            Poll::Ready(Some(Err(error))) => Step::Failure(error.into().to_string()),
+        }));
+        let message = match step.unwrap_or_else(|_| Step::Failure("Internal error".to_owned())) {
+            Step::Pending => return Poll::Pending,
+            Step::Data(json) => return Poll::Ready(Some(Ok(Event::default().data(json)))),
+            Step::End if self.drop_stream() => "Internal error".to_owned(),
+            Step::End => return Poll::Ready(None),
+            Step::Failure(message) => {
+                // The stream has already failed. A panic in its destructors adds nothing.
+                self.drop_stream();
+                message
+            }
+        };
+        self.1.0.store(true, Ordering::Relaxed);
+        tracing::error!(error = message, "the response stream failed");
+        let data = serde_json::json!({ "error": message }).to_string();
+        Poll::Ready(Some(Ok(Event::default().event("error").data(data))))
+    }
+}
+
 /// Conversion of a handler's return value into a [`Response`].
 ///
-/// It is implemented for every [`Serialize`] type and for [`Response`].
+/// It is implemented for every [`Serialize`] type and for [`Response`]. A stream is
+/// not a value: wrap it with [`Response::stream`].
 pub trait IntoInvocationResponse {
     /// Converts `self` into a response.
     fn into_invocation_response(self) -> Response;
@@ -209,6 +376,7 @@ mod tests {
             ("application/json;q=0, text/plain;q=0, */*", Binary),
             ("application/*;q=0, application/json", Json),
             ("application/json;q=0, application/*", Binary),
+            ("text/event-stream, text/plain", Text),
             // Two Accept fields reach the policy joined by a comma.
             ("text/plain,application/json", Json),
         ];

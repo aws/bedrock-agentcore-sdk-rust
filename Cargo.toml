@@ -15,6 +15,7 @@ exclude = ["/.github"]
 default = ["runtime"]
 runtime = [
     "dep:axum",
+    "dep:futures-core",
     "dep:http-body",
     "dep:serde",
     "dep:serde_json",
@@ -24,6 +25,7 @@ runtime = [
 ]
 
 [dependencies]
+futures-core = { version = "0.3", optional = true }
 http = "1"
 http-body = { version = "1", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "json"], optional = true }
@@ -34,6 +36,7 @@ tracing = { version = "0.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "time"] }
@@ -47,3 +50,7 @@ required-features = ["runtime"]
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "streaming"
+required-features = ["runtime"]
