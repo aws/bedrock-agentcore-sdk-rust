@@ -9,6 +9,14 @@ The tests in `tests/` of the crate serve an app on a real socket. The tests here
 
 The `Container Test` job builds and tests the image from the tested commit. `Live Integration Test` loads that same image, deploys it, invokes it and removes its fixture. The test agent (`src/bin/agent.rs`) echoes its request, and its reply carries the commit it was built from, and the test compares it with the tested commit.
 
+## Identity
+
+The test agent has two Identity actions. `api_key` gets the API key of a credential provider and replies whether it equals the expected synthetic key. `oauth2_m2m` gets a machine-to-machine token and replies whether one arrived. The request names the provider, and the reply is a boolean: no credential leaves the agent. A failed action replies with the error text and how the AWS SDK classifies the failure, for example `GetResourceApiKey failed: dispatch failure`.
+
+The container test runs both actions without AgentCore. The agent gets a region and no AWS credentials, so it never calls a service: without a workload access token an action fails before the AWS SDK is used, and with one the SDK fails before it sends a request. The test also checks that the image carries the root certificates for TLS.
+
+The image is static, and the TLS library of the AWS SDK has C sources. The `Dockerfile` compiles them with clang against the musl headers of the target, for `linux/amd64` and `linux/arm64` from either build host.
+
 ## Which pull requests run them
 
 Every pull request, push to `main` and reviewed dispatch starts a validation matrix with independent `Build`, `Test`, `Check` and `MSRV` jobs. `MSRV` checks the minimum Rust version declared in `Cargo.toml`. One matrix failure does not cancel the other entries.

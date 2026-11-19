@@ -100,3 +100,7 @@ required-features = ["runtime"]
 [[test]]
 name = "logging"
 required-features = ["runtime"]
+
+[[test]]
+name = "identity"
+required-features = ["runtime", "identity"]

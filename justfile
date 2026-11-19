@@ -59,7 +59,7 @@ coverage-unit:
 
 coverage-local:
     mkdir -p target/coverage
-    cargo llvm-cov --locked --test contract --test logging --lcov --output-path target/coverage/integration-local.info
+    cargo llvm-cov --locked --test contract --test logging --test identity --lcov --output-path target/coverage/integration-local.info
     uv run --no-project python .github/scripts/coverage.py normalize integration-local
 
 coverage-agent layer:
