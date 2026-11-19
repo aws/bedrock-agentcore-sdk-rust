@@ -13,7 +13,7 @@ exclude = ["/integration", "/.github", "/codecov.yml"]
 
 [features]
 default = ["runtime", "identity"]
-identity = ["dep:aws-sdk-bedrockagentcore", "dep:aws-types"]
+identity = ["dep:aws-sdk-bedrockagentcore", "dep:aws-types", "tokio/time"]
 runtime = [
     "dep:axum",
     "dep:futures-core",
@@ -43,13 +43,14 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-bedrockagentcore = { version = "1.87", features = ["test-util"] }
+aws-smithy-http-client = { version = "1", features = ["test-util"] }
 aws-smithy-mocks = "0.3"
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
@@ -58,6 +59,16 @@ uuid = "1"
 [[example]]
 name = "api-key"
 path = "examples/api_key.rs"
+required-features = ["runtime", "identity"]
+
+[[example]]
+name = "oauth2-m2m"
+path = "examples/oauth2_m2m.rs"
+required-features = ["runtime", "identity"]
+
+[[example]]
+name = "user-federation"
+path = "examples/user_federation.rs"
 required-features = ["runtime", "identity"]
 
 [[example]]

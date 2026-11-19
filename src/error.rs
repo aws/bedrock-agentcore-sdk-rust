@@ -22,6 +22,14 @@ pub enum ErrorKind {
     MissingWorkloadToken,
     /// AgentCore Identity answered successfully and returned no API key.
     NoApiKey,
+    /// AgentCore Identity answered a request for an OAuth2 token with neither a token
+    /// nor an authorization URL.
+    NoTokenOrAuthUrl,
+    /// The application's function for the authorization URL returned an error, which
+    /// is the [`source`](std::error::Error::source).
+    AuthorizationCallbackFailed,
+    /// No OAuth2 token arrived in the time allowed for the user to give consent.
+    AuthorizationTimedOut,
     /// A call to AgentCore Identity failed. The text of the error names the operation,
     /// the error code of the service and the request ID, for example
     /// `GetResourceApiKey failed: AccessDeniedException (request ID: ...)`. A failure
@@ -35,7 +43,15 @@ impl ErrorKind {
     /// Whether errors of this kind come from the `identity` module. Their source can
     /// hold a credential.
     fn is_identity(self) -> bool {
-        matches!(self, Self::MissingWorkloadToken | Self::NoApiKey | Self::Service)
+        matches!(
+            self,
+            Self::MissingWorkloadToken
+                | Self::NoApiKey
+                | Self::NoTokenOrAuthUrl
+                | Self::AuthorizationCallbackFailed
+                | Self::AuthorizationTimedOut
+                | Self::Service
+        )
     }
 }
 
@@ -51,7 +67,8 @@ impl ErrorKind {
 ///
 /// The source of an Identity error can hold a credential. For example, the
 /// `SdkError` of a response that could not be decoded keeps the response body, which
-/// can contain the API key. The `Debug` output of an Identity error therefore leaves
+/// can contain the API key, and the error of an application's function for the
+/// authorization URL can contain that URL. The `Debug` output of an Identity error therefore leaves
 /// the source out. The source itself is unchanged: formatting it, or a report that
 /// walks the source chain, can print what it holds.
 pub struct Error {

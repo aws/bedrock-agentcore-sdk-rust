@@ -5,15 +5,19 @@
 //! the invocation, which says on whose behalf the agent acts.
 //!
 //! ```no_run
-//! use bedrock_agentcore::identity::IdentityClient;
+//! use bedrock_agentcore::identity::{AuthFlow, IdentityClient};
 //!
 //! async fn call_orders(identity: &IdentityClient) -> Result<(), bedrock_agentcore::Error> {
 //!     let key = identity.api_key("orders-api").send().await?;
-//!     // Pass `key.expose()` to the orders client where the request is made.
-//!     # let _ = key;
+//!     let token = identity.oauth2_token("orders", AuthFlow::M2m).scopes(["orders/read"]).send().await?;
+//!     // Pass `key.expose()` or `token.expose()` to the orders client where the
+//!     // request is made.
+//!     # let _ = (key, token);
 //!     Ok(())
 //! }
 //! ```
+//!
+//! [`Oauth2TokenBuilder`] describes the flow in which a user gives consent.
 //!
 //! # One client for all requests
 //!
@@ -36,7 +40,7 @@
 //!
 //! # Secrets
 //!
-//! Credentials are returned in types such as [`ApiKey`], whose `Debug` output never
+//! Credentials are returned in [`ApiKey`] and [`AccessToken`], whose `Debug` output never
 //! contains the value. Read the value with `expose()` where it is used, and keep it
 //! out of logs. See [`Error`] for the source of a failed operation.
 
@@ -53,10 +57,13 @@ use aws_types::SdkConfig;
 use crate::{Error, ErrorKind, RequestContext, context::WorkloadAccessToken};
 
 mod api_key;
+mod oauth2;
+mod poller;
 #[cfg(test)]
 mod tests;
 
 pub use api_key::{ApiKey, ApiKeyBuilder};
+pub use oauth2::{AccessToken, AuthFlow, AuthorizationUrl, Oauth2TokenBuilder};
 
 /// Defines a credential type that follows [`WorkloadAccessToken`]: an owned string
 /// that `Debug` never prints.
@@ -127,6 +134,12 @@ impl IdentityClient {
     /// Starts a request for the API key of the credential provider `provider`.
     pub fn api_key(&self, provider: impl Into<String>) -> ApiKeyBuilder {
         ApiKeyBuilder::new(self.client.clone(), provider.into())
+    }
+
+    /// Starts a request for an OAuth2 access token of the credential provider
+    /// `provider`, obtained with `flow`.
+    pub fn oauth2_token(&self, provider: impl Into<String>, flow: AuthFlow) -> Oauth2TokenBuilder {
+        Oauth2TokenBuilder::new(self.client.clone(), provider.into(), flow)
     }
 }
 
