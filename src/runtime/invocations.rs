@@ -86,7 +86,7 @@ async fn respond(
     drop(payload);
     tracing::Span::current().record("session_id", session_id.as_str());
 
-    let ctx = headers::context(headers, session_id, request_id);
+    let ctx = headers::context(headers, session_id, request_id, state.tasks.clone());
     let response = match context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await {
         Ok(response) => {
             // Several Accept fields mean the same as one field with a comma-separated list.

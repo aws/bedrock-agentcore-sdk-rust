@@ -23,8 +23,8 @@
 //! # Features
 //!
 //! - `runtime` (default): the HTTP server in the `runtime` module. Without it the
-//!   crate has no networking dependencies. The [`context`] module is always
-//!   available.
+//!   crate has no networking dependencies. The [`context`] and [`tasks`] modules are
+//!   always available.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
@@ -33,6 +33,7 @@ pub mod context;
 mod error;
 #[cfg(feature = "runtime")]
 pub mod runtime;
+pub mod tasks;
 
 pub use context::RequestContext;
 pub use error::{Error, ErrorKind};
