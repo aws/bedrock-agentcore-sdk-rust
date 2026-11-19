@@ -71,6 +71,18 @@ async fn read_calendar(identity: &IdentityClient) -> Result<(), bedrock_agentcor
 
 The application also needs a callback endpoint that completes the consent for the right user. See [OAuth2 authorization URL session binding](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/oauth2-authorization-url-session-binding.html). [examples/oauth2_m2m.rs](examples/oauth2_m2m.rs) and [examples/user_federation.rs](examples/user_federation.rs) are complete agents. The second one streams the authorization URL to its caller.
 
+To call another AgentCore service for the same user, use the generated client of the `IdentityClient`. Its `Invoke*` operations, such as `InvokeAgentRuntime` and `InvokeCodeInterpreter`, forward the current invocation's workload access token by default.
+
+```rust
+let reply = identity
+    .data_plane()
+    .invoke_agent_runtime()
+    .agent_runtime_arn(other_agent_arn)
+    .payload(payload)
+    .send()
+    .await?;
+```
+
 ## Features
 
 | Feature | Default | Provides |

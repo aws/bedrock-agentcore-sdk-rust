@@ -578,6 +578,7 @@ dependencies = [
  "aws-sdk-bedrockagentcore",
  "aws-smithy-http-client",
  "aws-smithy-mocks",
+ "aws-smithy-runtime-api",
  "aws-types",
  "axum",
  "futures-core",
