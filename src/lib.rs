@@ -20,17 +20,26 @@
 //! }
 //! ```
 //!
+//! The `identity` module gets the credentials that the agent needs for the services
+//! it calls, such as API keys, from
+//! [AgentCore Identity](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/identity.html).
+//!
 //! # Features
 //!
-//! - `runtime` (default): the HTTP server in the `runtime` module. Without it the
-//!   crate has no networking dependencies. The [`context`] and [`tasks`] modules are
-//!   always available.
+//! - `runtime` (default): the HTTP server in the `runtime` module.
+//! - `identity` (default): the client of AgentCore Identity in the `identity` module.
+//!   It depends on the AWS SDK for Rust.
+//!
+//! With neither feature the crate has no networking dependencies. The [`context`]
+//! and [`tasks`] modules are always available.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
 
 pub mod context;
 mod error;
+#[cfg(feature = "identity")]
+pub mod identity;
 #[cfg(feature = "runtime")]
 pub mod runtime;
 pub mod tasks;

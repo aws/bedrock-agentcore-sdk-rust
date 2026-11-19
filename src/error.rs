@@ -17,6 +17,26 @@ pub enum ErrorKind {
     /// tasks were still running when the grace period ended. The server has cancelled
     /// its requests by then. Tracked background tasks may still be running.
     ShutdownTimeout,
+    /// An Identity operation had no workload access token: none was given to the
+    /// operation, and the request context held none or the call ran outside one.
+    MissingWorkloadToken,
+    /// AgentCore Identity answered successfully and returned no API key.
+    NoApiKey,
+    /// A call to AgentCore Identity failed. The text of the error names the operation,
+    /// the error code of the service and the request ID, for example
+    /// `GetResourceApiKey failed: AccessDeniedException (request ID: ...)`. A failure
+    /// without a response has the classification of the AWS SDK instead, such as
+    /// `dispatch failure`. [`source`](std::error::Error::source) is the `SdkError` of
+    /// the generated operation.
+    Service,
+}
+
+impl ErrorKind {
+    /// Whether errors of this kind come from the `identity` module. Their source can
+    /// hold a credential.
+    fn is_identity(self) -> bool {
+        matches!(self, Self::MissingWorkloadToken | Self::NoApiKey | Self::Service)
+    }
 }
 
 /// Error returned by this crate.
@@ -24,7 +44,16 @@ pub enum ErrorKind {
 /// Its `Display` text describes this error only. The underlying cause, when there is
 /// one, is available from [`source`](std::error::Error::source) and is not repeated
 /// in the text.
-#[derive(Debug)]
+/// The text of [`ErrorKind::Service`] also has the error code and the request ID of
+/// the failed call, which a log needs to tell failures apart.
+///
+/// # Secrets in the source
+///
+/// The source of an Identity error can hold a credential. For example, the
+/// `SdkError` of a response that could not be decoded keeps the response body, which
+/// can contain the API key. The `Debug` output of an Identity error therefore leaves
+/// the source out. The source itself is unchanged: formatting it, or a report that
+/// walks the source chain, can print what it holds.
 pub struct Error {
     kind: ErrorKind,
     message: String,
@@ -32,12 +61,11 @@ pub struct Error {
 }
 
 impl Error {
-    #[cfg(feature = "runtime")]
     pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self { kind, message: message.into(), source: None }
     }
 
-    #[cfg(feature = "runtime")]
+    #[cfg(any(feature = "runtime", feature = "identity"))]
     pub(crate) fn with_source(mut self, source: impl Into<BoxError>) -> Self {
         self.source = Some(source.into());
         self
@@ -46,6 +74,18 @@ impl Error {
     /// The category of this error.
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Error");
+        debug.field("kind", &self.kind).field("message", &self.message);
+        if self.kind.is_identity() {
+            debug.finish_non_exhaustive()
+        } else {
+            debug.field("source", &self.source).finish()
+        }
     }
 }
 
@@ -74,5 +114,14 @@ mod tests {
         let error = Error::new(ErrorKind::Bind, "failed to bind 127.0.0.1:8080").with_source(cause);
         assert_eq!(error.to_string(), "failed to bind 127.0.0.1:8080");
         assert_eq!(error.source().map(ToString::to_string).as_deref(), Some("address in use"));
+    }
+
+    #[test]
+    fn debug_output_of_a_runtime_error_includes_its_source() {
+        let cause = std::io::Error::other("address in use");
+        let error = Error::new(ErrorKind::Bind, "failed to bind").with_source(cause);
+        let debug = format!("{error:?}");
+        assert!(debug.starts_with("Error { kind: Bind, message: \"failed to bind\", source: Some("), "{debug}");
+        assert!(debug.contains("address in use"), "{debug}");
     }
 }

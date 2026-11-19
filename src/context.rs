@@ -30,7 +30,11 @@ use std::{fmt, future::Future, sync::Arc};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::tasks::AsyncTasks;
+use crate::{Error, ErrorKind, tasks::AsyncTasks};
+
+/// The header that carries the workload access token, in lowercase.
+#[cfg(feature = "runtime")]
+pub(crate) const WORKLOAD_ACCESS_TOKEN_HEADER: &str = "x-amz-bedrock-agentcore-identity-wat";
 
 tokio::task_local! {
     static CURRENT: RequestContext;
@@ -61,6 +65,28 @@ pub(crate) fn sync_scope<R>(ctx: RequestContext, f: impl FnOnce() -> R) -> R {
 /// that was not wrapped in [`scope`].
 pub fn current() -> Option<RequestContext> {
     CURRENT.try_with(Clone::clone).ok()
+}
+
+/// The workload access token of the invocation that the calling code runs in.
+///
+/// The token is an owned copy, for a call that needs it outside the context. Code
+/// that already holds a [`RequestContext`] can borrow the token with
+/// [`RequestContext::workload_access_token`].
+///
+/// # Errors
+///
+/// [`ErrorKind::MissingWorkloadToken`] when the call runs outside an invocation, or
+/// when the context has no token or an empty one.
+pub fn workload_access_token() -> Result<WorkloadAccessToken, Error> {
+    current()
+        .and_then(|ctx| ctx.workload_access_token().cloned())
+        .filter(|token| !token.expose().is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::MissingWorkloadToken,
+                "No nonempty workload access token in the current request context.",
+            )
+        })
 }
 
 /// A workload access token of AgentCore Identity.
@@ -295,6 +321,28 @@ mod tests {
             }
             assert_eq!(seen.lock().unwrap().as_deref(), Some("dropped"), "spawned: {spawned}");
         }
+    }
+
+    #[tokio::test]
+    async fn owned_token_accessor_needs_a_nonempty_token_in_the_ambient_context() {
+        let with = |token: Option<&str>| {
+            let mut builder = RequestContext::builder("s");
+            if let Some(token) = token {
+                builder = builder.workload_access_token(WorkloadAccessToken::new(token));
+            }
+            scope(builder.build(), async { workload_access_token() })
+        };
+        assert_eq!(with(Some("SECRET-TOKEN")).await.unwrap().expose(), "SECRET-TOKEN");
+
+        // Outside a context, without a token, and with the empty token of a hand-built context.
+        for missing in [workload_access_token(), with(None).await, with(Some("")).await] {
+            let error = missing.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::MissingWorkloadToken);
+            assert_eq!(error.to_string(), "No nonempty workload access token in the current request context.");
+        }
+        // The borrowed getter still returns the empty token as it was given.
+        let ctx = RequestContext::builder("s").workload_access_token(WorkloadAccessToken::new("")).build();
+        assert_eq!(ctx.workload_access_token().map(WorkloadAccessToken::expose), Some(""));
     }
 
     #[test]

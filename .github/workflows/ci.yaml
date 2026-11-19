@@ -45,6 +45,9 @@ jobs:
           msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" test --all-targets --locked
+          cargo "+$msrv" build --all-targets --no-default-features --locked
+          cargo "+$msrv" build --all-targets --no-default-features --features runtime --locked
+          cargo "+$msrv" build --all-targets --no-default-features --features identity --locked
       - uses: astral-sh/setup-uv@v6
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
