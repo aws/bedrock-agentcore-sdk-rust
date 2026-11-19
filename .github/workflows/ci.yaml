@@ -148,13 +148,16 @@ jobs:
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
       - uses: astral-sh/setup-uv@v6
-      - name: Install LLVM tools
-        run: rustup component add llvm-tools-preview
-      - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
       - uses: actions/download-artifact@v4
         with:
           name: agent-image
+      - name: Install the agent compiler
+        run: |
+          rustc_version=$(jq -r '.rustc' target/coverage/agent-build.json | sed -n 's/^release: //p')
+          rustup toolchain install "$rustc_version" --profile minimal --component llvm-tools-preview
+          echo "RUSTUP_TOOLCHAIN=$rustc_version" >> "$GITHUB_ENV"
+      - name: Install grcov
+        run: cargo install grcov --locked --version 0.10.8
       - name: Load the tested image
         run: |
           docker load --input image.tar
