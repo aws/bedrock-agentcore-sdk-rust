@@ -152,6 +152,7 @@ jobs:
     env:
       AWS_REGION: us-west-2
       FIXTURE_MANIFEST: ${{ github.workspace }}/fixture-manifest.json
+      IDENTITY_MANIFEST: ${{ github.workspace }}/identity-manifest.json
       FIXTURE_REPOSITORY: ${{ github.repository }}
       ECR_REPOSITORY_URI: ${{ secrets.INTEGRATION_ECR_REPOSITORY_URI }}
       RUNTIME_ROLE_ARN: ${{ secrets.INTEGRATION_RUNTIME_ROLE_ARN }}
@@ -203,13 +204,18 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           export FIXTURE_OWNER="pr${PR_NUMBER:-0}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          echo "FIXTURE_OWNER=$FIXTURE_OWNER" >>"$GITHUB_ENV"
           integration/fixture.sh deploy &
           deploy=$!
           built=0
-          just build-live || built=$?
+          # The Identity resources have their own manifest, so they are created
+          # while the runtime deploys.
+          { just build-live && just identity-fixture; } || built=$?
           wait "$deploy"
           echo "AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST")" >>"$GITHUB_ENV"
           exit "$built"
+      - name: Test AgentCore Identity directly
+        run: just test-identity-live
       - name: Test the deployed agent
         env:
           AGENT_COVERAGE_DIR: ${{ github.workspace }}/target/coverage/profiles/integration-live
@@ -240,13 +246,16 @@ jobs:
             echo "- Image ID: \`$(cat image-id 2>/dev/null)\`"
             echo '```json'
             jq 'del(.runtime_arn)' "$FIXTURE_MANIFEST" 2>/dev/null || echo '{"fixture": "not created"}'
+            cat "$IDENTITY_MANIFEST" 2>/dev/null || echo '{"identity": "not created"}'
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: fixture-manifest
-          path: ${{ env.FIXTURE_MANIFEST }}
+          path: |
+            ${{ env.FIXTURE_MANIFEST }}
+            ${{ env.IDENTITY_MANIFEST }}
           if-no-files-found: ignore
       # A dispatched run is not attached to the pull request. This status shows
       # its result on the tested commit.

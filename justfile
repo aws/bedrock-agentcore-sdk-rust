@@ -73,9 +73,19 @@ test-container:
     AGENT_IMAGE={{image}} EXPECTED_REVISION={{revision}} \
         cargo test --locked --manifest-path integration/Cargo.toml --test container
 
-# Compile the live tests. CI does this while the fixture deploys.
+# Compile the live tests and the Identity fixture. CI does this while the fixture deploys.
 build-live:
-    cargo test --locked --manifest-path integration/Cargo.toml --features live --test live --no-run
+    cargo test --locked --manifest-path integration/Cargo.toml --features live --test live --test identity --no-run
+    cargo build --locked --manifest-path integration/Cargo.toml --features live --bin identity-fixture
+
+# Create the Identity resources of this run. Needs FIXTURE_OWNER, FIXTURE_REPOSITORY,
+# IDENTITY_MANIFEST and AWS credentials. `integration/fixture.sh cleanup` removes them.
+identity-fixture:
+    cargo run --locked --manifest-path integration/Cargo.toml --features live --bin identity-fixture
+
+# Test AgentCore Identity directly. Needs the Identity resources of this run.
+test-identity-live:
+    cargo test --locked --manifest-path integration/Cargo.toml --features live --test identity
 
 # Test the deployed agent. Needs AGENT_RUNTIME_ARN and AWS credentials.
 test-live:

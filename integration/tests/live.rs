@@ -19,7 +19,7 @@ type InvokeError = aws_sdk_bedrockagentcore::error::SdkError<
     aws_sdk_bedrockagentcore::config::http::HttpResponse,
 >;
 
-async fn collect_coverage(client: &Client, session: &str) {
+async fn collect_coverage(client: &Client, session: &str, user: Option<&str>) {
     if agentcore_integration_tests::coverage_dir().is_none() {
         return;
     }
@@ -27,6 +27,7 @@ async fn collect_coverage(client: &Client, session: &str) {
         .invoke_agent_runtime()
         .agent_runtime_arn(required_env("AGENT_RUNTIME_ARN"))
         .runtime_session_id(session)
+        .set_runtime_user_id(user.map(str::to_owned))
         .content_type("application/json")
         .accept("application/json")
         .payload(Blob::new(br#"{"action":"coverage"}"#.to_vec()))
@@ -64,14 +65,14 @@ async fn call(
     let output = match request.send().await {
         Ok(output) => output,
         Err(error) => {
-            collect_coverage(client, session).await;
+            collect_coverage(client, session, None).await;
             return Err(Box::new(error));
         }
     };
     assert_eq!(output.status_code, Some(200));
     assert_eq!(output.runtime_session_id.as_deref(), Some(session));
     let body = output.response.collect().await.unwrap().into_bytes().to_vec();
-    collect_coverage(client, session).await;
+    collect_coverage(client, session, None).await;
     Ok((output.content_type, body))
 }
 
@@ -127,7 +128,7 @@ impl Events {
                 Some(bytes) => self.buffer.extend_from_slice(&bytes.unwrap()),
                 None => {
                     assert!(self.buffer.is_empty(), "the stream ended inside a record: {:?}", self.buffer);
-                    collect_coverage(&self.client, &self.session).await;
+                    collect_coverage(&self.client, &self.session, None).await;
                     return None;
                 }
             }
@@ -323,6 +324,51 @@ async fn stream_whose_caller_disconnects_ends_and_leaves_no_source_behind() {
         assert!(Instant::now() < deadline, "a stream of 10 seconds still has a source after 60 seconds");
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// Invokes an Identity action of the agent for the test user. AgentCore Runtime then
+/// sends the agent a workload access token for that user, which the action uses.
+async fn invoke_for_user(client: &Client, payload: Value) -> Value {
+    let session = new_session();
+    let user = agentcore_integration_tests::identity_fixture::USER_ID;
+    let output = client
+        .invoke_agent_runtime()
+        .agent_runtime_arn(required_env("AGENT_RUNTIME_ARN"))
+        .runtime_session_id(&session)
+        .runtime_user_id(user)
+        .content_type("application/json")
+        .accept("application/json")
+        .payload(Blob::new(payload.to_string()))
+        .send()
+        .await
+        .unwrap_or_else(|error| {
+            panic!("InvokeAgentRuntime: {}", agentcore_integration_tests::identity_fixture::describe(&error))
+        });
+    assert_eq!(output.status_code, Some(200));
+    assert_eq!(output.runtime_session_id.as_deref(), Some(session.as_str()));
+    let body = output.response.collect().await.unwrap().into_bytes();
+    collect_coverage(client, &session, Some(user)).await;
+    serde_json::from_slice(&body).expect("expected a JSON reply from the Identity action")
+}
+
+/// E7: the deployed agent gets the API key of the run's provider with the token of
+/// its invocation. The agent compares the key and replies with the outcome only.
+#[tokio::test]
+async fn deployed_agent_gets_the_api_key_with_the_token_of_its_invocation() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let names = agentcore_integration_tests::identity_fixture::Names::from_env();
+    let action = json!({ "action": "api_key", "provider": names.api_key_provider, "expected": names.synthetic_key });
+    assert_eq!(invoke_for_user(&client, action).await, json!({ "matches": true }));
+}
+
+/// E5: the deployed agent gets a machine-to-machine token from the run's provider.
+#[tokio::test]
+async fn deployed_agent_gets_a_machine_to_machine_token_with_the_token_of_its_invocation() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let names = agentcore_integration_tests::identity_fixture::Names::from_env();
+    let scope = agentcore_integration_tests::identity_fixture::SCOPE;
+    let action = json!({ "action": "oauth2_m2m", "provider": names.oauth2_provider, "scopes": [scope] });
+    assert_eq!(invoke_for_user(&client, action).await, json!({ "has_token": true }));
 }
 
 /// The fixture runtime ends a session that has been idle for 60 seconds. Two sessions
