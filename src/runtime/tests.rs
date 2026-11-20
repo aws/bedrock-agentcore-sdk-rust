@@ -1050,13 +1050,169 @@ async fn fallback_of_the_customer_routes_is_kept_when_serving_and_when_exported(
     assert_eq!((status, &*body), (404, &b""[..]));
 }
 
+type Events = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Adds a layer that records each request it sees, before it passes the request on.
+fn recorded(builder: Builder, name: &'static str, events: &Events) -> Builder {
+    let events = events.clone();
+    builder.layer(axum::middleware::from_fn(move |request: Request<Body>, next: axum::middleware::Next| {
+        events.lock().unwrap().push(format!("{name} {} {}", request.method(), request.uri().path()));
+        next.run(request)
+    }))
+}
+
+#[tokio::test]
+async fn layer_sees_every_request_once_when_the_app_serves_and_when_its_router_is_exported() {
+    let with_routes = || custom_routes().fallback(|| async { (StatusCode::NOT_FOUND, "customer fallback") });
+    let json_404 = r#"{"error":"Not found"}"#;
+    // (routes of the customer, exported router, reply of /plain, reply of /unknown)
+    let cases = [
+        (false, false, (404, json_404), (404, json_404)),
+        // The JSON 404 is not part of the exported router.
+        (false, true, (404, ""), (404, "")),
+        (true, false, (200, "no context needed"), (404, "customer fallback")),
+        (true, true, (200, "no context needed"), (404, "customer fallback")),
+    ];
+    for (routes, exported, plain, unknown) in cases {
+        let events = Events::default();
+        let builder = recorded(BedrockAgentCoreApp::builder().invocation(echo), "layer", &events);
+        let app = if routes { builder.routes(with_routes()) } else { builder }.build().unwrap();
+        let router = if exported { app.router() } else { app.standalone_router() };
+        let app = App(router, app.tasks().clone());
+
+        // (method, path, status and body. `None` skips the body)
+        let requests = [
+            ("POST", "/invocations", (200, None)),
+            ("GET", "/ping", (200, None)),
+            ("POST", "/ping", (405, Some(""))),
+            ("GET", "/plain", (plain.0, Some(plain.1))),
+            ("GET", "/unknown", (unknown.0, Some(unknown.1))),
+        ];
+        for (method, path, (status, body)) in requests {
+            let (actual, _, bytes) = app.fetch(method, path, &[(SESSION, "s")], "{}").await;
+            let case = format!("routes: {routes}, exported: {exported}, {method} {path}");
+            assert_eq!(actual, status, "{case}");
+            assert!(body.is_none_or(|body| body.as_bytes() == &*bytes), "{case}: {bytes:?}");
+        }
+        let expected = requests.map(|(method, path, _)| format!("layer {method} {path}"));
+        assert_eq!(*events.lock().unwrap(), expected, "routes: {routes}, exported: {exported}");
+    }
+}
+
+#[tokio::test]
+async fn layer_added_last_runs_first_whatever_the_order_of_layer_and_routes_calls() {
+    let events = Events::default();
+    let builder = || BedrockAgentCoreApp::builder().invocation(echo);
+    let layers = |builder| recorded(recorded(builder, "first", &events), "second", &events);
+    for builder in [layers(builder().routes(custom_routes())), layers(builder()).routes(custom_routes())] {
+        let app = App::new(builder);
+        assert_eq!(app.fetch("GET", "/plain", &[], Body::empty()).await.0, 200);
+        assert_eq!(std::mem::take(&mut *events.lock().unwrap()), ["second GET /plain", "first GET /plain"]);
+    }
+}
+
+#[tokio::test]
+async fn layer_can_reply_without_calling_the_app() {
+    let called = Arc::new(AtomicBool::new(false));
+    let flag = called.clone();
+    let handler = move |payload: Value| {
+        flag.store(true, Ordering::SeqCst);
+        std::future::ready(Ok::<_, BoxError>(payload))
+    };
+    let deny =
+        axum::middleware::from_fn(|_: Request<Body>, _: axum::middleware::Next| async { StatusCode::UNAUTHORIZED });
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler).layer(deny));
+    assert_eq!(app.fetch("POST", "/invocations", &[(SESSION, "s")], "{}").await.0, 401);
+    assert!(!called.load(Ordering::SeqCst));
+}
+
+/// The layer runs after the route is selected and before the app reads the request.
+#[tokio::test]
+async fn layer_changes_the_headers_the_app_reads_but_not_the_route_and_has_no_context() {
+    let seen = Events::default();
+    let events = seen.clone();
+    let layer = axum::middleware::from_fn(move |mut request: Request<Body>, next: axum::middleware::Next| {
+        events.lock().unwrap().push(ambient_session());
+        request.headers_mut().insert(SESSION, "from-layer".parse().unwrap());
+        *request.uri_mut() = "/unknown".parse().unwrap();
+        next.run(request)
+    });
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).layer(layer));
+
+    assert_eq!(app.invoke(&[(SESSION, "from-client")], "{}").await.1["session_id"], "from-layer");
+    assert_eq!(app.ping().await["status"], "Healthy");
+    assert_eq!(*seen.lock().unwrap(), ["no context", "no context"]);
+}
+
+#[tokio::test]
+async fn stream_passes_through_a_layer_one_event_at_a_time() {
+    let (sender, handler) = channel_handler::<u8>();
+    let app = App::new(recorded(BedrockAgentCoreApp::builder().invocation(handler), "layer", &Events::default()));
+    sender.send(Ok(1)).unwrap();
+    // A layer that collected the body would wait here for the end of the stream.
+    let mut frames = tokio::time::timeout(Duration::from_secs(10), app.stream("s")).await.expect("no reply arrived");
+    assert_eq!(next_event(&mut frames).await.as_deref(), Some("data: 1\n\n"));
+    sender.send(Ok(2)).unwrap();
+    assert_eq!(next_event(&mut frames).await.as_deref(), Some("data: 2\n\n"));
+    drop(sender);
+    assert_eq!(next_event(&mut frames).await, None);
+}
+
+#[derive(Clone)]
+struct CountsApplications(Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S> tower::Layer<S> for CountsApplications {
+    type Service = S;
+
+    fn layer(&self, inner: S) -> S {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        inner
+    }
+}
+
+/// axum constructs the layer of a route without state at each request, unless the
+/// router is given its state first. A panic of `Layer::layer` would then leave `build`.
+#[tokio::test]
+async fn layers_are_constructed_in_build_and_not_when_a_request_arrives() {
+    let applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stateless = Router::new().route("/stateless", get(|| async { "mine" }));
+    let builder = BedrockAgentCoreApp::builder().invocation(echo).routes(stateless);
+    let app = builder.layer(CountsApplications(applied.clone())).build().unwrap();
+    let in_build = applied.load(Ordering::SeqCst);
+    assert!(in_build > 0);
+
+    for router in [app.standalone_router(), app.router()] {
+        let (status, _, body) = App(router, app.tasks().clone()).fetch("GET", "/stateless", &[], Body::empty()).await;
+        assert_eq!((status, &*body), (200, &b"mine"[..]));
+    }
+    assert_eq!(applied.load(Ordering::SeqCst), in_build);
+}
+
+#[derive(Clone)]
+struct PanicsWhenApplied;
+
+impl<S> tower::Layer<S> for PanicsWhenApplied {
+    type Service = S;
+
+    fn layer(&self, _inner: S) -> S {
+        panic!("the layer refused")
+    }
+}
+
+const _: fn() = || {
+    fn is_send_and_sync<T: Send + Sync>() {}
+    is_send_and_sync::<Builder>();
+};
+
 #[test]
 fn build_rejects_incomplete_or_invalid_configuration() {
     let no_handler = BedrockAgentCoreApp::builder();
     let zero_heartbeat = BedrockAgentCoreApp::builder().invocation(echo).stream_heartbeat(Duration::ZERO);
     // A route of the customer with the path and method of a route of the SDK.
     let duplicate = Router::new().route("/ping", get(|| async { "mine" }));
-    let duplicate_route = BedrockAgentCoreApp::builder().invocation(echo).routes(duplicate);
+    // The routes are combined before the layer is applied, so the routes are reported.
+    let duplicate_route = BedrockAgentCoreApp::builder().invocation(echo).routes(duplicate).layer(PanicsWhenApplied);
+    let failing_layer = BedrockAgentCoreApp::builder().invocation(echo).layer(PanicsWhenApplied);
     // Two routers that are valid alone and cannot be combined.
     let twice = || Router::new().route("/twice", get(|| async { "mine" }));
     let overlapping_calls = BedrockAgentCoreApp::builder().invocation(echo).routes(twice()).routes(twice());
@@ -1066,7 +1222,8 @@ fn build_rejects_incomplete_or_invalid_configuration() {
     let cases = [
         (no_handler, "handler"),
         (zero_heartbeat, "heartbeat"),
-        (duplicate_route, "/ping"),
+        (duplicate_route, "the routes cannot be combined: Overlapping method route. Handler for `GET /ping`"),
+        (failing_layer, "a layer could not be applied: the layer refused"),
         (overlapping_calls, "/twice"),
         (two_fallbacks, "both have a fallback"),
     ];

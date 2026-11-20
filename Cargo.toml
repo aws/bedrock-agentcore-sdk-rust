@@ -24,6 +24,8 @@ runtime = [
     "tokio/signal",
     "tokio/sync",
     "tokio/time",
+    "dep:tower-layer",
+    "dep:tower-service",
     "dep:tracing",
 ]
 
@@ -38,6 +40,8 @@ axum = { version = "0.8.9", default-features = false, features = ["tokio", "http
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 tokio = { version = "1.48", default-features = false, features = ["rt"] }
+tower-layer = { version = "0.3.3", optional = true }
+tower-service = { version = "0.3.3", optional = true }
 tracing = { version = "0.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 

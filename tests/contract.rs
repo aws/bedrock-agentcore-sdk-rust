@@ -417,6 +417,32 @@ async fn shutdown_deadline_ends_connections_that_are_still_open() {
     }
 }
 
+/// The request waits inside a layer of the customer, which never calls the app. The
+/// deadline must cancel the layer itself.
+#[tokio::test]
+async fn shutdown_deadline_cancels_a_request_that_waits_inside_a_layer() {
+    let (entered, mut was_entered) = mpsc::channel(1);
+    let (dropped, mut was_dropped) = mpsc::channel(1);
+    let layer = axum::middleware::from_fn(move |_request: axum::extract::Request, _next: axum::middleware::Next| {
+        let (entered, on_drop) = (entered.clone(), SignalOnDrop(dropped.clone()));
+        async move {
+            let _on_drop = on_drop;
+            entered.send(()).await.unwrap();
+            std::future::pending::<StatusCode>().await
+        }
+    });
+    let server =
+        Server::start(BedrockAgentCoreApp::builder().invocation(echo).layer(layer).shutdown_grace(GRACE)).await;
+    let reply =
+        tokio::spawn(client().post(format!("{}/invocations", server.base)).header(SESSION, "s").body("{}").send());
+    assert_eq!(timeout(DEADLINE, was_entered.recv()).await.expect("the request did not reach the layer"), Some(()));
+
+    let (result, _) = server.shut_down().await;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::ShutdownTimeout);
+    assert_eq!(reply.await.unwrap().unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(timeout(DEADLINE, was_dropped.recv()).await.expect("the layer was not dropped"), Some(()));
+}
+
 /// HTTP/2 runs each request as a stream of one connection. At the deadline both
 /// requests of the connection are ended.
 #[tokio::test]

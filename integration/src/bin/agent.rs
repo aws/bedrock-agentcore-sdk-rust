@@ -12,7 +12,12 @@ use std::{
 };
 
 use aws_config::{BehaviorVersion, timeout::TimeoutConfig};
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    extract::Request as HttpRequest,
+    middleware::{self, Next},
+    routing::get,
+};
 use bedrock_agentcore::{
     RequestContext, context,
     identity::{AuthFlow, IdentityClient},
@@ -215,6 +220,13 @@ async fn version(ctx: Result<RequestContext, axum::response::Response>) -> Strin
     format!("{} for {session}", option_env!("AGENT_REVISION").unwrap_or("unknown"))
 }
 
+/// A layer around the whole app. It marks every reply, `/ping` included.
+async fn mark_reply(request: HttpRequest, next: Next) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert("x-agent-layer", http::HeaderValue::from_static("applied"));
+    response
+}
+
 #[tokio::main]
 async fn main() -> Result<(), bedrock_agentcore::Error> {
     tracing_subscriber::fmt().with_ansi(false).init();
@@ -231,6 +243,7 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
     BedrockAgentCoreApp::builder()
         .invocation(handle)
         .routes(routes)
+        .layer(middleware::from_fn(mark_reply))
         .body_limit(8 * 1024 * 1024)
         .stream_heartbeat(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(3))
