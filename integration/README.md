@@ -15,6 +15,8 @@ Every pull request, push to `main` and reviewed dispatch starts a validation mat
 
 `Local Coverage` and `Container Test` run alongside the matrix. `Live Integration Test` starts only after every matrix entry and both of those jobs succeed. `Coverage Report` then collects the available coverage artifacts, including partial results when a job fails.
 
+Coverage jobs install checksum-verified release binaries of `cargo-llvm-cov` 0.9.1 and `grcov` 0.10.8. The installer is pinned to a commit and configured to fail if a binary is unavailable, without compiling from source.
+
 ## Run locally
 
 ```sh
