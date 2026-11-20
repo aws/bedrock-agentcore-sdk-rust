@@ -13,7 +13,7 @@ use std::{
 
 use bedrock_agentcore::{
     ErrorKind, RequestContext, context,
-    runtime::{BedrockAgentCoreApp, Response},
+    runtime::{BedrockAgentCoreApp, Response, WarmupHook},
 };
 use common::*;
 use futures_util::stream;
@@ -68,6 +68,37 @@ async fn header_names_are_case_insensitive_and_non_text_values_count_as_absent()
     let reply: Value = serde_json::from_str(&response[response.find("\r\n\r\n").unwrap()..]).unwrap();
     assert_eq!((reply["session_id"].as_str(), reply["request_id"].as_str()), (Some("from-body"), Some("Req-1")));
     assert_eq!(reply["headers"], json!({ "authorization": "Bearer abc", CUSTOM: "Acme" }));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn warmup_call_without_a_body_succeeds_and_ping_answers_while_its_handler_waits() {
+    let (entered, mut was_entered) = mpsc::channel(1);
+    let (release, released) = tokio::sync::watch::channel(false);
+    let memory = move || {
+        let (entered, mut released) = (entered.clone(), released.clone());
+        async move {
+            entered.send(()).await?;
+            released.wait_for(|released| *released).await?;
+            Ok::<(), BoxError>(())
+        }
+    };
+    let hook = WarmupHook::new("/warmup").memory(memory);
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(echo).warmup_hook(hook)).await;
+
+    // As the service sends it: no body, no Content-Type and no Content-Length.
+    let mut stream = tokio::net::TcpStream::connect(server.base.trim_start_matches("http://")).await.unwrap();
+    let request = "POST /warmup HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+                   X-Amzn-Bedrock-AgentCore-Runtime-Warmup-Type: memory\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    timeout(DEADLINE, was_entered.recv()).await.expect("the handler did not start").unwrap();
+    assert_eq!(server.ping().await["status"], "Healthy");
+
+    release.send(true).unwrap();
+    let response = String::from_utf8(read_until_closed(&mut stream).await).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let reply: Value = serde_json::from_str(&response[response.find("\r\n\r\n").unwrap()..]).unwrap();
+    assert_eq!(reply, json!({ "status": "ok", "type": "memory", "result": "completed" }));
     server.stop().await;
 }
 

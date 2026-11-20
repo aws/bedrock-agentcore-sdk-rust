@@ -7,6 +7,9 @@
 //! - `GET /ping` reports health: `Healthy`, or `HealthyBusy` while background work
 //!   is tracked. See [`crate::tasks`] and [`Builder::ping`].
 //!
+//! With [`Builder::warmup_hook`] it also serves the build warmup hook, as `POST` on
+//! the path that you choose. See [`WarmupHook`] for its requests and replies.
+//!
 //! # Invocation requests
 //!
 //! The server takes these steps in order. The first failure decides the reply.
@@ -38,6 +41,7 @@ mod response;
 mod serve;
 #[cfg(test)]
 mod tests;
+mod warmup;
 
 use std::{any::Any, convert::Infallible, fmt, net::SocketAddr, time::Duration};
 
@@ -56,6 +60,7 @@ pub use self::{
     handler::InvocationHandler,
     ping::PingStatus,
     response::{IntoInvocationResponse, Response},
+    warmup::WarmupHook,
 };
 use crate::{Error, ErrorKind, tasks::AsyncTasks};
 
@@ -80,6 +85,7 @@ pub struct Builder {
     shutdown_grace: Duration,
     routes: Vec<Router>,
     layers: Vec<Box<dyn Fn(Router) -> Router + Send + Sync>>,
+    warmup_hook: Option<WarmupHook>,
 }
 
 impl Builder {
@@ -200,7 +206,8 @@ impl Builder {
     ///
     /// AgentCore Runtime calls `GET /ping` without the headers of your caller. A
     /// layer that rejects such requests, for example an authorization check, makes
-    /// the agent unhealthy. Let `/ping` pass.
+    /// the agent unhealthy. Let `/ping` pass. The same holds for the path of the
+    /// [warmup hook](Self::warmup_hook), which the service also calls without them.
     ///
     /// # When the layer runs
     ///
@@ -247,6 +254,23 @@ impl Builder {
         self
     }
 
+    /// Serves the build warmup hook of AgentCore Runtime as `POST` on the path of
+    /// `hook`, on the same port as the other routes of the app. A later call replaces
+    /// the hook of an earlier one.
+    ///
+    /// The path must equal `hooksConfiguration.build.warmup.action.httpPost.path` of
+    /// the agent runtime, and `httpPost.port` must be unset or equal to the serving
+    /// port. See [`WarmupHook`] for what the handlers are for and how the route
+    /// replies.
+    ///
+    /// The hook route is not one of the routes of [`routes`](Self::routes): its
+    /// handlers get no [`RequestContext`](crate::RequestContext), and the app keeps
+    /// its JSON `404` for unknown paths.
+    pub fn warmup_hook(mut self, hook: WarmupHook) -> Self {
+        self.warmup_hook = Some(hook);
+        self
+    }
+
     /// Builds the app.
     ///
     /// # Errors
@@ -257,6 +281,8 @@ impl Builder {
     /// - The stream heartbeat interval is zero.
     /// - The routers given to [`routes`](Self::routes) cannot be combined: a route has
     ///   the path and method of another route, or two of the routers have a fallback.
+    /// - The path of the [warmup hook](Self::warmup_hook) breaks one of its rules, or
+    ///   the hook has the path and method of another route.
     /// - A layer given to [`layer`](Self::layer) panics while it is applied.
     pub fn build(self) -> Result<BedrockAgentCoreApp, Error> {
         let handler = self.handler.ok_or_else(|| {
@@ -268,6 +294,9 @@ impl Builder {
                 "the stream heartbeat interval must be greater than zero",
             ));
         }
+        if let Some(hook) = &self.warmup_hook {
+            hook.validate()?;
+        }
         let tasks = AsyncTasks::new();
         let state = AppState {
             handler,
@@ -275,7 +304,7 @@ impl Builder {
             tasks,
             stream_heartbeat: self.stream_heartbeat,
         };
-        let (body_limit, routes, layers) = (self.body_limit, self.routes, self.layers);
+        let (body_limit, routes, layers, warmup_hook) = (self.body_limit, self.routes, self.layers, self.warmup_hook);
         let has_routes = !routes.is_empty();
         // axum panics when two routes have the same path and method, and when two
         // merged routers both have a fallback.
@@ -283,8 +312,12 @@ impl Builder {
             let sdk = Router::new()
                 .route("/invocations", post(invocations::invocations))
                 .layer(DefaultBodyLimit::max(body_limit))
-                .route("/ping", get(ping))
-                .with_state(state.clone());
+                .route("/ping", get(ping));
+            let sdk = match warmup_hook {
+                Some(hook) => hook.add_route(sdk),
+                None => sdk,
+            }
+            .with_state(state.clone());
             match routes.into_iter().reduce(Router::merge) {
                 Some(routes) => {
                     sdk.merge(routes.layer(middleware::from_fn_with_state(state.clone(), extract::route_context)))
@@ -364,6 +397,7 @@ impl BedrockAgentCoreApp {
             shutdown_grace: Duration::from_secs(30),
             routes: Vec::new(),
             layers: Vec::new(),
+            warmup_hook: None,
         }
     }
 
@@ -457,8 +491,8 @@ impl BedrockAgentCoreApp {
         self.served.clone()
     }
 
-    /// The routes of the app as an axum router: `POST /invocations`, `GET /ping` and
-    /// the routes given to [`Builder::routes`]. Use it to mount the app in a server
+    /// The routes of the app as an axum router: `POST /invocations`, `GET /ping`, the
+    /// [warmup hook](Builder::warmup_hook) and the routes given to [`Builder::routes`]. Use it to mount the app in a server
     /// that you run yourself, for example with `Router::merge`, or to wrap it in
     /// middleware with `Router::layer`. A layer that you add wraps the app's routes,
     /// so it sees each request before the app does.

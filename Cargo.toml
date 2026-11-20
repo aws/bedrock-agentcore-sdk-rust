@@ -97,6 +97,10 @@ required-features = ["runtime"]
 name = "streaming"
 required-features = ["runtime"]
 
+[[example]]
+name = "warmup"
+required-features = ["runtime"]
+
 [[test]]
 name = "contract"
 required-features = ["runtime"]

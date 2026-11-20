@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -12,15 +12,15 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     http::{HeaderMap, Request, StatusCode, header::CONTENT_TYPE},
-    routing::get,
+    routing::{get, post},
 };
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Barrier, mpsc};
+use tokio::sync::{Barrier, Semaphore, mpsc};
 use tower::ServiceExt;
 
-use super::{BedrockAgentCoreApp, Builder, PingStatus, Response};
+use super::{BedrockAgentCoreApp, Builder, PingStatus, Response, WarmupHook};
 use crate::{ErrorKind, RequestContext, context, tasks::AsyncTasks};
 
 const SESSION: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
@@ -1218,6 +1218,8 @@ fn build_rejects_incomplete_or_invalid_configuration() {
     let overlapping_calls = BedrockAgentCoreApp::builder().invocation(echo).routes(twice()).routes(twice());
     let fallback = || Router::new().fallback(|| async { "mine" });
     let two_fallbacks = BedrockAgentCoreApp::builder().invocation(echo).routes(fallback()).routes(fallback());
+    let hook = |path| BedrockAgentCoreApp::builder().invocation(echo).warmup_hook(WarmupHook::new(path));
+    let hook_on_customer_route = hook("/warmup").routes(Router::new().route("/warmup", post(|| async { "mine" })));
     // (builder, a part of the reason that the error gives)
     let cases = [
         (no_handler, "handler"),
@@ -1226,6 +1228,9 @@ fn build_rejects_incomplete_or_invalid_configuration() {
         (failing_layer, "a layer could not be applied: the layer refused"),
         (overlapping_calls, "/twice"),
         (two_fallbacks, "both have a fallback"),
+        (hook("/warmup/"), "the warmup hook path must be canonical"),
+        (hook("/invocations"), "POST /invocations"),
+        (hook_on_customer_route, "POST /warmup"),
     ];
     for (builder, reason) in cases {
         let description = format!("{builder:?}");
@@ -1233,4 +1238,196 @@ fn build_rejects_incomplete_or_invalid_configuration() {
         assert_eq!(error.kind(), ErrorKind::InvalidConfig, "{description}");
         assert!(error.to_string().contains(reason), "{error}");
     }
+}
+
+const WARMUP_TYPE: &str = "x-amzn-bedrock-agentcore-runtime-warmup-type";
+
+fn warmup_app(hook: WarmupHook) -> App {
+    App::new(BedrockAgentCoreApp::builder().invocation(echo).warmup_hook(hook))
+}
+
+/// Posts a warmup call with the given values of the warmup type header and no body.
+async fn warm(app: &App, path: &str, types: &[&[u8]]) -> (u16, Value) {
+    let mut request = Request::builder().method("POST").uri(path);
+    for value in types {
+        request = request.header(WARMUP_TYPE, *value);
+    }
+    let response = app.0.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+fn warmed(warmup_type: &str, result: &str) -> (u16, Value) {
+    (200, json!({ "status": "ok", "type": warmup_type, "result": result }))
+}
+
+fn count(runs: &Arc<AtomicUsize>) -> impl Fn() -> std::future::Ready<Result<(), BoxError>> + Send + Sync + 'static {
+    let runs = runs.clone();
+    move || {
+        runs.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn warmup_runs_the_handler_of_the_requested_type_and_skips_a_type_without_one() {
+    let (memory, disk) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    // A handler that was replaced by a later one. It must not run.
+    let replaced = || async { Err::<(), BoxError>("replaced".into()) };
+    let both = warmup_app(WarmupHook::new("/warmup").memory(count(&memory)).disk(count(&disk)));
+    let memory_only = warmup_app(WarmupHook::new("/").memory(replaced).memory(count(&memory)));
+    let disk_only = warmup_app(WarmupHook::new("/ping").disk(replaced).disk(count(&disk)));
+    // (app, path, header value, reply, runs of the memory and the disk handler so far)
+    let cases = [
+        (&both, "/warmup", "memory", warmed("memory", "completed"), (1, 0)),
+        (&both, "/warmup", " Disk ", warmed("disk", "completed"), (1, 1)),
+        (&both, "/warmup", "MEMORY", warmed("memory", "completed"), (2, 1)),
+        (&memory_only, "/", "memory", warmed("memory", "completed"), (3, 1)),
+        (&memory_only, "/", "dIsk", warmed("disk", "skipped"), (3, 1)),
+        (&disk_only, "/ping", "\tdisk\t", warmed("disk", "completed"), (3, 2)),
+        (&disk_only, "/ping", "Memory", warmed("memory", "skipped"), (3, 2)),
+    ];
+    for (app, path, header, reply, runs) in cases {
+        assert_eq!(warm(app, path, &[header.as_bytes()]).await, reply, "{path} {header:?}");
+        assert_eq!((memory.load(Ordering::SeqCst), disk.load(Ordering::SeqCst)), runs, "{path} {header:?}");
+    }
+    // The hook on `POST /ping` leaves the health check on `GET /ping`.
+    assert_eq!(disk_only.ping().await["status"], "Healthy");
+}
+
+#[tokio::test]
+async fn warmup_type_header_errors_report_what_was_received() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let app = warmup_app(WarmupHook::new("/warmup").memory(count(&runs)).disk(count(&runs)));
+    // (values of the header, the received text as the JSON string in the message)
+    let cases: [(&[&[u8]], &str); 8] = [
+        (&[], r#""""#),
+        (&[b""], r#""""#),
+        (&[b" Bogus "], r#"" Bogus ""#),
+        (&[b"memory, disk"], r#""memory, disk""#),
+        (&[b"memory", b"disk"], r#""memory, disk""#),
+        (&[b"memory", b"memory"], r#""memory, memory""#),
+        (&[b"say \"disk\""], r#""say \"disk\"""#),
+        (&[b"\xffmemory"], "\"\u{fffd}memory\""),
+    ];
+    for (values, received) in cases {
+        let error = format!("X-Amzn-Bedrock-AgentCore-Runtime-Warmup-Type must be 'memory' or 'disk', got {received}");
+        assert_eq!(warm(&app, "/warmup", values).await, (400, json!({ "error": error })), "{values:?}");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn failed_warmup_is_a_500_with_its_type_and_later_calls_still_run() {
+    const FAIL: usize = 1;
+    const PANIC: usize = 2;
+    let next = Arc::new(AtomicUsize::new(0));
+    // Fails once in the way that the test asked for, then succeeds.
+    let handler = || {
+        let next = next.clone();
+        move || {
+            let outcome = next.swap(0, Ordering::SeqCst);
+            async move {
+                match outcome {
+                    FAIL => Err(BoxError::from("the model file is missing")),
+                    PANIC => panic!("warmup handler panic"),
+                    _ => Ok(()),
+                }
+            }
+        }
+    };
+    let app = warmup_app(WarmupHook::new("/warmup").memory(handler()).disk(handler()));
+    // (outcome of the handler, warmup type of the failed call, error of the reply)
+    let cases = [
+        (FAIL, "memory", "the model file is missing"),
+        (FAIL, "disk", "the model file is missing"),
+        (PANIC, "memory", "Internal error"),
+        (PANIC, "disk", "Internal error"),
+    ];
+    for (outcome, failed, error) in cases {
+        next.store(outcome, Ordering::SeqCst);
+        let reply = warm(&app, "/warmup", &[failed.as_bytes()]).await;
+        assert_eq!(reply, (500, json!({ "error": error, "type": failed })));
+        for warmup_type in ["memory", "disk"] {
+            let reply = warm(&app, "/warmup", &[warmup_type.as_bytes()]).await;
+            assert_eq!(reply, warmed(warmup_type, "completed"), "after {failed} {error}");
+        }
+    }
+    // The server still serves its other routes.
+    assert_eq!(app.invoke(&[(SESSION, "s")], "{}").await.0, StatusCode::OK);
+}
+
+/// Subtracts one from the number of running handlers when a handler future ends or is dropped.
+struct Running(Arc<AtomicUsize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn warmup_handlers_run_one_at_a_time_and_a_dropped_call_frees_the_next_one() {
+    let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (entered, mut was_entered) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    // Reports that it runs, then waits for a permit of the test.
+    let handler = || {
+        let (running, most, entered, release) = (running.clone(), most.clone(), entered.clone(), release.clone());
+        move || {
+            let (running, most, entered, release) = (running.clone(), most.clone(), entered.clone(), release.clone());
+            async move {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let _running = Running(running);
+                entered.send(()).unwrap();
+                release.acquire().await?.forget();
+                Ok::<(), BoxError>(())
+            }
+        }
+    };
+    let app = Arc::new(warmup_app(WarmupHook::new("/warmup").memory(handler()).disk(handler())));
+    let call = |warmup_type: &'static str| {
+        let app = app.clone();
+        tokio::spawn(async move { warm(&app, "/warmup", &[warmup_type.as_bytes()]).await })
+    };
+
+    let first = call("memory");
+    was_entered.recv().await.unwrap();
+    let second = call("disk");
+    // The second call gets every chance to start its handler while the first one is held.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(was_entered.try_recv().is_err(), "the second handler started while the first one ran");
+    release.add_permits(1);
+    assert_eq!(first.await.unwrap(), warmed("memory", "completed"));
+    was_entered.recv().await.unwrap();
+    release.add_permits(1);
+    assert_eq!(second.await.unwrap(), warmed("disk", "completed"));
+
+    // A call whose request is dropped while its handler waits.
+    let dropped = call("memory");
+    was_entered.recv().await.unwrap();
+    dropped.abort();
+    assert!(dropped.await.unwrap_err().is_cancelled());
+    release.add_permits(1);
+    assert_eq!(call("disk").await.unwrap(), warmed("disk", "completed"));
+    assert_eq!((running.load(Ordering::SeqCst), most.load(Ordering::SeqCst)), (0, 1));
+}
+
+#[tokio::test]
+async fn warmup_route_exists_only_with_a_hook_and_unknown_paths_keep_the_json_404() {
+    let not_found = (404, json!({ "error": "Not found" }));
+    let without_hook = App::new(BedrockAgentCoreApp::builder().invocation(echo));
+    assert_eq!(warm(&without_hook, "/warmup", &[b"memory"]).await, not_found);
+    let with_hook = warmup_app(WarmupHook::new("/warmup"));
+    assert_eq!(warm(&with_hook, "/warmup", &[b"memory"]).await, warmed("memory", "skipped"));
+    assert_eq!(warm(&with_hook, "/other", &[b"memory"]).await, not_found);
+    // A layer wraps the hook route like every other route of the app.
+    let events = Events::default();
+    let builder = BedrockAgentCoreApp::builder().invocation(echo).warmup_hook(WarmupHook::new("/warmup"));
+    let layered = App::new(recorded(builder, "layer", &events));
+    assert_eq!(warm(&layered, "/warmup", &[b"disk"]).await, warmed("disk", "skipped"));
+    assert_eq!(*events.lock().unwrap(), ["layer POST /warmup"]);
 }

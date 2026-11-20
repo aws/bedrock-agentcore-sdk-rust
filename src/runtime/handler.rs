@@ -13,7 +13,7 @@ use super::response::{IntoInvocationResponse, Response};
 use crate::RequestContext;
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type HandlerFuture = Pin<Box<dyn Future<Output = Result<Response, HandlerError>> + Send>>;
+type HandlerFuture = BoxFuture<Result<Response, HandlerError>>;
 
 pub(crate) enum HandlerError {
     Decode(serde_json::Error),
@@ -22,25 +22,27 @@ pub(crate) enum HandlerError {
     Panicked,
 }
 
-/// Turns an unwinding panic of the wrapped future into [`HandlerError::Panicked`].
-struct CatchPanic(Option<HandlerFuture>);
+pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-impl Future for CatchPanic {
-    type Output = Result<Response, HandlerError>;
+/// Resolves to `None` when the wrapped future panics and unwinds.
+pub(crate) struct CatchPanic<T>(pub(crate) Option<BoxFuture<T>>);
+
+impl<T> Future for CatchPanic<T> {
+    type Output = Option<T>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(future) = self.0.as_mut() else { return Poll::Ready(Err(HandlerError::Panicked)) };
+        let Some(future) = self.0.as_mut() else { return Poll::Ready(None) };
         match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(output)) => {
                 self.0 = None;
-                Poll::Ready(output)
+                Poll::Ready(Some(output))
             }
             Err(_) => {
                 // Dropping the future can run destructors that panic again.
                 let future = self.0.take();
                 let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
-                Poll::Ready(Err(HandlerError::Panicked))
+                Poll::Ready(None)
             }
         }
     }
@@ -106,7 +108,7 @@ where
     let call = Arc::new(call);
     Erased(Arc::new(move |body, ctx| {
         let call = call.clone();
-        Box::pin(CatchPanic(Some(Box::pin(async move {
+        let guarded = CatchPanic(Some(Box::pin(async move {
             let request = serde_json::from_slice(&body).map_err(HandlerError::Decode)?;
             drop(body);
             match call(request, ctx).await {
@@ -115,7 +117,8 @@ where
                 // the panic boundary.
                 Err(error) => Err(HandlerError::Failed(error.into().to_string())),
             }
-        }))))
+        })));
+        Box::pin(async move { guarded.await.unwrap_or(Err(HandlerError::Panicked)) })
     }))
 }
 
