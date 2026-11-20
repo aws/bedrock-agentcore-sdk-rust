@@ -29,24 +29,13 @@ Coverage jobs install checksum-verified release binaries of `cargo-llvm-cov` 0.9
 ## Run locally
 
 ```sh
-just image linux/amd64      # or linux/arm64 with QEMU installed
-just test-container
+just ci-local      # every job that needs no cloud access
+just live-local    # Live Integration Test, with credentials for the fixture account
 ```
 
-To deploy by hand, build the `linux/arm64` image and use the fixture script with your own credentials:
+`ci-local` runs the validation matrix, both local coverage collections and the container test. It needs Docker with arm64 emulation (QEMU), `uv`, `cargo-llvm-cov` and `grcov`.
 
-```sh
-just image
-export AGENT_IMAGE=agentcore-rust-sdk-test-agent:local AGENT_REVISION=$(git rev-parse HEAD)
-export FIXTURE_REPOSITORY=aws/bedrock-agentcore-sdk-rust FIXTURE_OWNER=local_$(date +%s)_$$
-export IDENTITY_MANIFEST=$PWD/identity-manifest.json
-export ECR_REPOSITORY_URI=<RepositoryUri output> RUNTIME_ROLE_ARN=<RuntimeRoleArn output>
-integration/fixture.sh deploy
-just identity-fixture
-just test-identity-live
-AGENT_RUNTIME_ARN=$(jq -r .runtime_arn fixture-manifest.json) just test-live
-integration/fixture.sh cleanup
-```
+`live-local` builds the `linux/arm64` image of the current commit, reads the repository and the runtime role from the outputs of the bootstrap stack, deploys a fixture owned by `local_<time>_<pid>`, runs both live tests and removes the fixture, also after a failure. It needs `aws`, `jq` and credentials that can do what the GitHub role can. Commit your change first: the agent reports the commit it was built from, and the test compares it with `HEAD`.
 
 ## Identity resources of a run
 

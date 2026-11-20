@@ -90,3 +90,51 @@ test-identity-live:
 # Test the deployed agent. Needs AGENT_RUNTIME_ARN and AWS credentials.
 test-live:
     EXPECTED_REVISION={{revision}} cargo test --locked --manifest-path integration/Cargo.toml --features live --test live
+
+# Build and test with the minimum Rust version declared in Cargo.toml.
+msrv:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+    rustup toolchain install "$msrv" --profile minimal
+    rustup run "$msrv" cargo test --all-targets --locked
+    rustup run "$msrv" cargo build --all-targets --no-default-features --locked
+    rustup run "$msrv" cargo build --all-targets {{runtime}} --locked
+    rustup run "$msrv" cargo build --all-targets {{identity}} --locked
+
+# Every CI job that needs no cloud access. Needs Docker with arm64 emulation.
+ci-local: build test check msrv coverage-unit coverage-local image test-container
+
+# The Live Integration Test job: deploy the image of this commit to AgentCore
+# Runtime, test it and remove the fixture. Needs AWS credentials for the account
+# of the bootstrap stack.
+live-local: image
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export AWS_REGION=${AWS_REGION:-us-west-2}
+    output() {
+        aws cloudformation describe-stacks --stack-name agentcore-rust-sdk-integration-bootstrap \
+            --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+    }
+    ECR_REPOSITORY_URI=$(output RepositoryUri)
+    RUNTIME_ROLE_ARN=$(output RuntimeRoleArn)
+    export ECR_REPOSITORY_URI RUNTIME_ROLE_ARN
+    export AGENT_IMAGE={{image}} AGENT_REVISION={{revision}}
+    export FIXTURE_REPOSITORY=aws/bedrock-agentcore-sdk-rust FIXTURE_OWNER=local_$(date +%s)_$$
+    export FIXTURE_MANIFEST=$PWD/target/fixture-manifest.json IDENTITY_MANIFEST=$PWD/target/identity-manifest.json
+    mkdir -p target
+    finish() {
+        status=$?
+        [ "$status" = 0 ] || integration/fixture.sh logs
+        integration/fixture.sh cleanup
+    }
+    trap finish EXIT
+    # The runtime needs about three minutes to become ready. The tests compile meanwhile.
+    integration/fixture.sh deploy &
+    deploy=$!
+    built=0
+    { just build-live && just identity-fixture; } || built=$?
+    wait "$deploy"
+    [ "$built" = 0 ]
+    just test-identity-live
+    AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST") just test-live
