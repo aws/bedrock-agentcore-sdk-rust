@@ -1,0 +1,184 @@
+//! The agent that the container and live tests deploy. Without an `action` it
+//! echoes the request and reports its context and the commit it was built from.
+//! The other actions produce the replies that the tests need to observe through
+//! AgentCore Runtime.
+
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{Router, routing::get};
+use bedrock_agentcore::{
+    RequestContext, context,
+    runtime::{BedrockAgentCoreApp, Response},
+};
+use futures_util::stream;
+use http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+/// The one request header whose value the agent returns. The tests send a value
+/// that is not a secret. No other header value is returned.
+const TEST_MARKER: &str = "x-amzn-bedrock-agentcore-runtime-custom-test";
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    #[default]
+    Echo,
+    /// Reply with the status in `code`.
+    Status,
+    /// Reply with a string value.
+    Text,
+    /// Reply with a raw HTTP response.
+    Raw,
+    /// Reply with the length of the `data` string.
+    Size,
+    /// Stream `count` items, `delay_ms` apart. Item `fail_at` is an error instead.
+    Stream,
+    /// Reply with the number of streams that are still producing.
+    Producers,
+    /// Mark this process, start a tracked background job of `seconds`, reply at once.
+    Job,
+    /// Mark this process and reply with the mark.
+    Mark,
+    /// Reply with the mark of this process and its background jobs.
+    Jobs,
+    Fail,
+    Panic,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    #[serde(default)]
+    action: Action,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The number of streams whose source has not been dropped yet.
+static PRODUCERS: AtomicUsize = AtomicUsize::new(0);
+
+struct Producer;
+
+impl Producer {
+    fn start() -> Self {
+        PRODUCERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        PRODUCERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A value that identifies this process. It is created by the first `job` or `mark`
+/// invocation, not at startup: a process started from a snapshot would otherwise
+/// carry the same value as the process it replaces.
+static MARK: Mutex<Option<String>> = Mutex::new(None);
+static COMPLETED_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+fn mark() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
+    MARK.lock().unwrap().get_or_insert_with(|| format!("{}-{nanos}", std::process::id())).clone()
+}
+
+fn numbers(count: u64, delay: Duration, fail_at: Option<u64>) -> Response {
+    let items = stream::unfold((0, Producer::start()), move |(n, producer)| async move {
+        if n == count {
+            return None;
+        }
+        tokio::time::sleep(delay).await;
+        let item = match fail_at {
+            Some(index) if index == n => Err(BoxError::from("deliberate stream failure")),
+            // The session is read while the stream runs, after the handler returned.
+            _ => Ok(json!({ "n": n, "session_id": context::current().map(|ctx| ctx.session_id().to_owned()) })),
+        };
+        Some((item, (n + 1, producer)))
+    });
+    Response::stream(items)
+}
+
+async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxError> {
+    let field = |name: &str| request.fields.get(name);
+    Ok(match request.action {
+        Action::Echo => Response::json(json!({
+            "echo": request.fields,
+            "session_id": ctx.session_id(),
+            "request_id": ctx.request_id(),
+            "test_marker": ctx.headers().get(TEST_MARKER).and_then(|value| value.to_str().ok()),
+            "has_workload_access_token": ctx.workload_access_token().is_some(),
+            "revision": option_env!("AGENT_REVISION").unwrap_or("unknown"),
+        })),
+        Action::Status => {
+            let code = field("code").and_then(Value::as_u64).ok_or("code must be a number")?;
+            Response::with_status(StatusCode::from_u16(code.try_into()?)?, json!({ "status": code }))
+        }
+        Action::Text => Response::json("plain text reply"),
+        Action::Raw => Response::from_http(
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/x-agent-test")
+                .body("raw reply".into())?,
+        ),
+        Action::Size => Response::json(json!({ "size": field("data").and_then(Value::as_str).map(str::len) })),
+        Action::Stream => {
+            let number = |name: &str| field(name).and_then(Value::as_u64);
+            let delay = Duration::from_millis(number("delay_ms").unwrap_or(0));
+            numbers(number("count").unwrap_or(3), delay, number("fail_at"))
+        }
+        Action::Producers => Response::json(json!({ "active": PRODUCERS.load(Ordering::SeqCst) })),
+        Action::Job => {
+            let seconds = field("seconds").and_then(Value::as_u64).ok_or("seconds must be a number")?;
+            // The guard moves into the job, so the agent stays busy for the job's lifetime.
+            let guard = ctx.tasks().track("test job");
+            tokio::spawn(context::scope(ctx.clone(), async move {
+                let _guard = guard;
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                COMPLETED_JOBS.fetch_add(1, Ordering::SeqCst);
+            }));
+            Response::json(json!({ "mark": mark() }))
+        }
+        Action::Mark => Response::json(json!({ "mark": mark() })),
+        Action::Jobs => Response::json(json!({
+            "mark": *MARK.lock().unwrap(),
+            "active": ctx.tasks().active_count(),
+            "completed": COMPLETED_JOBS.load(Ordering::SeqCst),
+        })),
+        Action::Fail => return Err("deliberate failure".into()),
+        Action::Panic => panic!("deliberate panic"),
+    })
+}
+
+/// A route of the agent itself. It reports the session when the request has one.
+async fn version(ctx: Result<RequestContext, axum::response::Response>) -> String {
+    let session = ctx.map_or("no session".to_owned(), |ctx| ctx.session_id().to_owned());
+    format!("{} for {session}", option_env!("AGENT_REVISION").unwrap_or("unknown"))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), bedrock_agentcore::Error> {
+    tracing_subscriber::fmt().with_ansi(false).init();
+    // The app is composed: it has a route of its own next to the routes of the SDK.
+    let routes = Router::new().route("/version", get(version));
+    // The defaults are a 1 MiB body limit, a 30 second heartbeat and a 30 second
+    // shutdown grace period. The tests send a larger payload, wait for a heartbeat
+    // and wait for a shutdown that reaches its deadline.
+    BedrockAgentCoreApp::builder()
+        .invocation(handle)
+        .routes(routes)
+        .body_limit(8 * 1024 * 1024)
+        .stream_heartbeat(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(3))
+        .build()?
+        .run()
+        .await
+}
