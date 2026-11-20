@@ -54,7 +54,14 @@ async fn start(client: &reqwest::Client) -> (Container, String) {
 fn stop(container: &Container) -> (String, Duration) {
     let started = Instant::now();
     docker(&["stop", "--time", "20", &container.0]);
-    (docker(&["inspect", "--format", "{{.State.ExitCode}}", &container.0]), started.elapsed())
+    let took = started.elapsed();
+    if let Some(directory) = agentcore_integration_tests::coverage_dir() {
+        std::fs::create_dir_all(&directory).unwrap();
+        let profile = directory.join(format!("{}.profraw", container.0));
+        docker(&["cp", &format!("{}:/profiles/agent.profraw", container.0), profile.to_str().unwrap()]);
+        assert!(std::fs::metadata(profile).unwrap().len() > 0, "the container wrote an empty coverage profile");
+    }
+    (docker(&["inspect", "--format", "{{.State.ExitCode}}", &container.0]), took)
 }
 
 /// The agent's grace period is 3 seconds. A stream that is still running then is

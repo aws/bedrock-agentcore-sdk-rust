@@ -22,6 +22,7 @@ permissions:
 env:
   TESTED_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
   IMAGE: agentcore-rust-sdk-test-agent:local
+  UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
   build-and-test:
@@ -44,6 +45,23 @@ jobs:
           msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" test --all-targets --locked
+      - uses: astral-sh/setup-uv@v6
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
+      - name: Install coverage tools
+        run: |
+          cargo install cargo-llvm-cov --locked --version 0.9.1
+          cargo install grcov --locked --version 0.10.8
+      - name: Collect unit coverage
+        run: just coverage-unit
+      - name: Collect local integration coverage
+        run: just coverage-local
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-local
+          path: target/coverage/*.info
+          if-no-files-found: error
 
   container:
     name: Container Test
@@ -55,14 +73,34 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
+      - uses: astral-sh/setup-uv@v6
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
+      - name: Install grcov
+        run: cargo install grcov --locked --version 0.10.8
       # The runner is x86. Emulation is needed to run the arm64 image, not to build it.
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
       - name: Build the arm64 agent image
-        run: just image
+        run: just image linux/arm64 1
+      - name: Save the matching coverage binary
+        run: uv run --no-project python .github/scripts/coverage.py extract "$IMAGE"
       - name: Test the container
+        env:
+          AGENT_COVERAGE_DIR: ${{ github.workspace }}/target/coverage/profiles/integration-container
         run: just test-container
+      - name: Generate container coverage
+        if: always() && hashFiles('target/coverage/profiles/integration-container/*.profraw') != ''
+        run: just coverage-agent integration-container
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-container
+          path: |
+            target/coverage/integration-container.info
+            target/coverage/profiles/integration-container
+          if-no-files-found: error
       - name: Save the tested image
         run: |
           docker image inspect --format '{{.Id}}' "$IMAGE" | tee image-id
@@ -73,6 +111,8 @@ jobs:
           path: |
             image.tar
             image-id
+            target/coverage/agent
+            target/coverage/agent-build.json
           retention-days: 1
 
   live:
@@ -107,9 +147,17 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
+      - uses: astral-sh/setup-uv@v6
       - uses: actions/download-artifact@v4
         with:
           name: agent-image
+      - name: Install the agent compiler
+        run: |
+          rustc_version=$(jq -r '.rustc' target/coverage/agent-build.json | sed -n 's/^release: //p')
+          rustup toolchain install "$rustc_version" --profile minimal --component llvm-tools-preview
+          echo "RUSTUP_TOOLCHAIN=$rustc_version" >> "$GITHUB_ENV"
+      - name: Install grcov
+        run: cargo install grcov --locked --version 0.10.8
       - name: Load the tested image
         run: |
           docker load --input image.tar
@@ -135,7 +183,20 @@ jobs:
           echo "AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST")" >>"$GITHUB_ENV"
           exit "$built"
       - name: Test the deployed agent
+        env:
+          AGENT_COVERAGE_DIR: ${{ github.workspace }}/target/coverage/profiles/integration-live
         run: just test-live
+      - name: Generate live agent coverage
+        if: always() && hashFiles('target/coverage/profiles/integration-live/*.profraw') != ''
+        run: just coverage-agent integration-live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-live
+          path: |
+            target/coverage/integration-live.info
+            target/coverage/profiles/integration-live
+          if-no-files-found: error
       - name: Print agent logs
         if: failure()
         run: integration/fixture.sh logs
@@ -170,3 +231,143 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/statuses/$TESTED_SHA" -f state="$STATE" \
             -f context="Live Integration Test (reviewed dispatch)" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  coverage-report:
+    name: Coverage Report
+    if: always() && !cancelled()
+    needs: [build-and-test, container, live]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+      - uses: astral-sh/setup-uv@v6
+      - name: Install grcov
+        run: cargo install grcov --locked --version 0.10.8
+      - uses: actions/download-artifact@v4
+        id: coverage-artifacts
+        with:
+          pattern: coverage-*
+          path: target/coverage
+          merge-multiple: true
+      - name: Report SDK line coverage
+        if: always() && !cancelled() && steps.coverage-artifacts.outcome == 'success'
+        run: uv run --no-project python .github/scripts/coverage.py summary
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
+        with:
+          name: sdk-coverage-report
+          path: |
+            target/coverage/*.info
+            target/coverage/summary.md
+            target/coverage/files.md
+          if-no-files-found: error
+      - name: Resolve the report's pull request
+        id: report-context
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            context=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TESTED_SHA/pulls" \
+              --jq "[.[] | select(.head.sha == \"$TESTED_SHA\" and .state == \"open\")][0] // {}")
+            PR_NUMBER=$(jq -r '.number // empty' <<<"$context")
+            PR_BRANCH=$(jq -r --arg fallback "$PR_BRANCH" '.head.ref // $fallback' <<<"$context")
+          fi
+          echo "pr=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "branch=$PR_BRANCH" >> "$GITHUB_OUTPUT"
+      - name: Update the pull request coverage report
+        if: >-
+          always() && !cancelled() && steps.report-context.outputs.pr != '' &&
+          hashFiles('target/coverage/summary.md') != '' &&
+          (github.event_name == 'workflow_dispatch' ||
+          github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.report-context.outputs.pr }}
+        run: |
+          {
+            echo '<!-- rust-sdk-coverage -->'
+            cat target/coverage/summary.md
+            echo "[CI run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > target/coverage/pr-comment.md
+          jq -n --rawfile body target/coverage/pr-comment.md '{body: $body}' > target/coverage/pr-comment.json
+          comment=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            | jq -r '[.[][] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- rust-sdk-coverage -->")))] | first | .id // empty')
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)" != "$TESTED_SHA" ]; then
+            echo "Skipping coverage comment because the pull request head changed."
+            exit 0
+          fi
+          if [ -n "$comment" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment" \
+              --input target/coverage/pr-comment.json > /dev/null
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+              --input target/coverage/pr-comment.json > /dev/null
+          fi
+      - name: Report Codecov onboarding status
+        if: always() && !cancelled() && vars.CODECOV_ENABLED != 'true'
+        run: |
+          echo 'Codecov uploads are disabled. Coverage reports remain available in GitHub. After onboarding the repository in Codecov, set the CODECOV_ENABLED repository variable to true.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload unit coverage
+        if: always() && !cancelled() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/unit.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/unit.info
+          flags: unit
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true
+      - name: Upload local integration coverage
+        if: always() && !cancelled() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/integration-local.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/integration-local.info
+          flags: integration-local
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true
+      - name: Upload container integration coverage
+        if: always() && !cancelled() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/integration-container.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/integration-container.info
+          flags: integration-container
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true
+      - name: Upload live integration coverage
+        if: always() && !cancelled() && vars.CODECOV_ENABLED == 'true' && hashFiles('target/coverage/integration-live.info') != ''
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        with:
+          files: target/coverage/integration-live.info
+          flags: integration-live
+          disable_search: true
+          plugins: noop
+          use_oidc: ${{ secrets.CODECOV_TOKEN == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ env.TESTED_SHA }}
+          override_pr: ${{ steps.report-context.outputs.pr }}
+          override_branch: ${{ steps.report-context.outputs.branch }}
+          fail_ci_if_error: true

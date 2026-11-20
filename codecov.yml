@@ -1,0 +1,44 @@
+codecov:
+  notify:
+    after_n_builds: 4
+
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+      unit:
+        flags: [unit]
+        informational: true
+      integration-local:
+        flags: [integration-local]
+        informational: true
+      integration-container:
+        flags: [integration-container]
+        informational: true
+      integration-live:
+        flags: [integration-live]
+        informational: true
+    patch:
+      default:
+        informational: true
+
+comment:
+  layout: "reach,diff,flags,files"
+  behavior: default
+  require_base: false
+  require_head: true
+
+flags:
+  unit:
+    paths: [src/]
+    carryforward: false
+  integration-local:
+    paths: [src/]
+    carryforward: false
+  integration-container:
+    paths: [src/]
+    carryforward: false
+  integration-live:
+    paths: [src/]
+    carryforward: false

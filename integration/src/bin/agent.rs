@@ -48,6 +48,8 @@ enum Action {
     Mark,
     /// Reply with the mark of this process and its background jobs.
     Jobs,
+    #[cfg(coverage)]
+    Coverage,
     Fail,
     Panic,
 }
@@ -153,8 +155,27 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
             "active": ctx.tasks().active_count(),
             "completed": COMPLETED_JOBS.load(Ordering::SeqCst),
         })),
+        #[cfg(coverage)]
+        Action::Coverage => Response::json(coverage_snapshot()?),
         Action::Fail => return Err("deliberate failure".into()),
         Action::Panic => panic!("deliberate panic"),
+    })
+}
+
+#[cfg(coverage)]
+fn coverage_snapshot() -> Result<agentcore_integration_tests::CoverageSnapshot, BoxError> {
+    unsafe extern "C" {
+        fn __llvm_profile_get_size_for_buffer() -> u64;
+        fn __llvm_profile_write_buffer(buffer: *mut std::ffi::c_char) -> std::ffi::c_int;
+    }
+    // The LLVM runtime provides the required size and writes into this owned buffer.
+    let mut profile = vec![0_u8; usize::try_from(unsafe { __llvm_profile_get_size_for_buffer() })?];
+    if unsafe { __llvm_profile_write_buffer(profile.as_mut_ptr().cast()) } != 0 {
+        return Err("could not collect the LLVM coverage profile".into());
+    }
+    Ok(agentcore_integration_tests::CoverageSnapshot {
+        revision: option_env!("AGENT_REVISION").unwrap_or("unknown").to_owned(),
+        profile,
     })
 }
 
