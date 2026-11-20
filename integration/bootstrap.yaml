@@ -212,6 +212,10 @@ Resources:
               - logs:DeleteLogGroup
               - logs:FilterLogEvents
             Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${FixturePrefix}*
+          - Sid: CreateDefaultTokenVault
+            Effect: Allow
+            Action: bedrock-agentcore:CreateTokenVault
+            Resource: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default
           # The Identity resources of a run: an API key provider, an OAuth2 provider
           # and a workload identity, all with the fixture prefix.
           - Sid: ManageTestCredentialProviders
@@ -267,6 +271,16 @@ Resources:
               StringEquals:
                 aws:RequestTag/repository: !Ref GitHubRepository
                 aws:RequestedRegion: !Ref AWS::Region
+          - Sid: TagTheSharedUserPool
+            Effect: Allow
+            Action: cognito-idp:TagResource
+            Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            Condition:
+              StringEquals:
+                aws:RequestTag/repository: !Ref GitHubRepository
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - repository
           - Sid: SetUpTheSharedUserPool
             Effect: Allow
             Action:
