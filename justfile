@@ -138,3 +138,4 @@ live-local: image
     [ "$built" = 0 ]
     just test-identity-live
     AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST") just test-live
+    HOOK_EVIDENCE=$PWD/target/hook-evidence.json integration/fixture.sh evidence

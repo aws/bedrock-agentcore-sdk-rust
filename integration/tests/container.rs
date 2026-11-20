@@ -192,6 +192,40 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
     assert_eq!(exit_code, "0", "{}", docker(&["logs", id]));
 }
 
+/// The build warmup hook as AgentCore Runtime calls it: no body, and the warmup type
+/// in a header. The memory call changes what the next invocation reports.
+#[tokio::test]
+async fn warmup_hook_runs_the_memory_handler_and_rejects_an_unknown_type() {
+    const WARMUP_TYPE: &str = "x-amzn-bedrock-agentcore-runtime-warmup-type";
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+    let (container, base) = start(&client).await;
+    let warmed = || async {
+        let request = client.post(format!("{base}/invocations")).header(SESSION, "warmup-session").body("{}");
+        request.send().await.unwrap().json::<Value>().await.unwrap()["warmed"].clone()
+    };
+    let warm = |warmup_type: &'static str| {
+        let request = client.post(format!("{base}/warmup")).header(WARMUP_TYPE, warmup_type);
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap())
+        }
+    };
+    let completed = |warmup_type: &str| (200, json!({ "status": "ok", "type": warmup_type, "result": "completed" }));
+    let unknown = "X-Amzn-Bedrock-AgentCore-Runtime-Warmup-Type must be 'memory' or 'disk', got \"cpu\"";
+
+    assert_eq!(warmed().await, json!(false));
+    // The disk call and a rejected call leave the memory state as it is.
+    assert_eq!(warm("disk").await, completed("disk"));
+    assert_eq!(warm("cpu").await, (400, json!({ "error": unknown })));
+    assert_eq!(warmed().await, json!(false));
+    assert_eq!(warm("memory").await, completed("memory"));
+    assert_eq!(warmed().await, json!(true));
+
+    let logs = docker(&["logs", &container.0]);
+    assert!(logs.contains("warmup completed") && logs.contains("invalid warmup type header"), "{logs}");
+    assert_eq!(stop(&container).0, "0", "{logs}");
+}
+
 /// The Identity actions without AgentCore: the agent has a region and no AWS
 /// credentials, so it never calls a service. Each action must fail in a known way
 /// within the time limit of the agent, and the token must stay out of its logs.

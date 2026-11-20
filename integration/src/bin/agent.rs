@@ -2,11 +2,13 @@
 //! echoes the request and reports its context and the commit it was built from.
 //! The other actions produce the replies that the tests need to observe through
 //! AgentCore Runtime. The Identity actions get a credential and reply with a boolean.
+//! The agent serves the build warmup hook on `/warmup`, and the echo reports whether
+//! the memory warmup has run in this process or in the snapshot that it started from.
 
 use std::{
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +23,7 @@ use axum::{
 use bedrock_agentcore::{
     RequestContext, context,
     identity::{AuthFlow, IdentityClient},
-    runtime::{BedrockAgentCoreApp, Response},
+    runtime::{BedrockAgentCoreApp, Response, WarmupHook},
 };
 use futures_util::stream;
 use http::StatusCode;
@@ -84,6 +86,21 @@ fn identity() -> &'static IdentityClient {
     IDENTITY.get().expect("the Identity client is set before the server starts")
 }
 
+/// Set by the memory warmup. A session that starts from the snapshot of a warmed
+/// agent sees it set without a warmup call of its own.
+static WARMED: AtomicBool = AtomicBool::new(false);
+
+async fn warm_memory() -> Result<(), BoxError> {
+    WARMED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Reads the file that every session reads when it starts: the agent itself.
+async fn warm_disk() -> Result<(), BoxError> {
+    tokio::task::spawn_blocking(|| std::fs::read(std::env::current_exe()?)).await??;
+    Ok(())
+}
+
 /// The number of streams whose source has not been dropped yet.
 static PRODUCERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -139,6 +156,7 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
             "test_marker": ctx.headers().get(TEST_MARKER).and_then(|value| value.to_str().ok()),
             "has_workload_access_token": ctx.workload_access_token().is_some(),
             "revision": option_env!("AGENT_REVISION").unwrap_or("unknown"),
+            "warmed": WARMED.load(Ordering::SeqCst),
         })),
         Action::Status => {
             let code = field("code").and_then(Value::as_u64).ok_or("code must be a number")?;
@@ -243,6 +261,7 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
     BedrockAgentCoreApp::builder()
         .invocation(handle)
         .routes(routes)
+        .warmup_hook(WarmupHook::new("/warmup").memory(warm_memory).disk(warm_disk))
         .layer(middleware::from_fn(mark_reply))
         .body_limit(8 * 1024 * 1024)
         .stream_heartbeat(Duration::from_secs(1))

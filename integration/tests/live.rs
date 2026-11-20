@@ -171,6 +171,16 @@ async fn deployed_echo_agent_returns_payload_session_and_revision() {
 
 /// AgentCore routes one session to one agent process. These requests therefore show
 /// that the process does not carry a header from one request into another.
+/// The fixture runtime has the build warmup hook. AgentCore Runtime called it before
+/// the runtime was ready, so a session that has never been warmed itself starts with
+/// the state that the memory handler left.
+#[tokio::test]
+async fn new_session_starts_with_the_state_of_the_memory_warmup() {
+    let client = Client::new(&aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await);
+    let reply = invoke(&client, &new_session(), None, json!({})).await;
+    assert_eq!(reply["warmed"], json!(true), "{reply}");
+}
+
 #[tokio::test]
 async fn one_session_keeps_each_request_separate() {
     let client = Client::new(&aws_config::load_from_env().await);
