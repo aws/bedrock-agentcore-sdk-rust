@@ -36,6 +36,41 @@ async fn call_orders(identity: &IdentityClient) -> Result<(), bedrock_agentcore:
 
 Create one `IdentityClient` at startup from the AWS configuration of the application. Inside an invocation, each request uses the workload access token that AgentCore Runtime sent with it. Elsewhere, give the request a token with `.workload_access_token(..)`. [examples/api_key.rs](examples/api_key.rs) is a complete agent.
 
+An OAuth2 access token is requested the same way:
+
+```rust
+use bedrock_agentcore::identity::{AuthFlow, IdentityClient};
+
+async fn call_orders(identity: &IdentityClient) -> Result<(), bedrock_agentcore::Error> {
+    let token = identity.oauth2_token("orders", AuthFlow::M2m).scopes(["orders/read"]).send().await?;
+    // Pass `token.expose()` to the orders client where the request is made.
+    Ok(())
+}
+```
+
+With `AuthFlow::UserFederation` the agent acts for a user. When the user has to give consent, `send` passes the authorization URL to the function given to `.on_auth_url(..)` and then waits up to ten minutes for the token:
+
+```rust
+use bedrock_agentcore::identity::{AuthFlow, AuthorizationUrl, IdentityClient};
+
+async fn deliver(url: AuthorizationUrl) -> Result<(), std::io::Error> {
+    // Send `url.expose()` to the user who started the request, and to nobody else.
+    Ok(())
+}
+
+async fn read_calendar(identity: &IdentityClient) -> Result<(), bedrock_agentcore::Error> {
+    let token = identity
+        .oauth2_token("calendar", AuthFlow::UserFederation)
+        .scopes(["calendar.read"])
+        .on_auth_url(deliver)
+        .send()
+        .await?;
+    Ok(())
+}
+```
+
+The application also needs a callback endpoint that completes the consent for the right user. See [OAuth2 authorization URL session binding](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/oauth2-authorization-url-session-binding.html). [examples/oauth2_m2m.rs](examples/oauth2_m2m.rs) and [examples/user_federation.rs](examples/user_federation.rs) are complete agents. The second one streams the authorization URL to its caller.
+
 ## Features
 
 | Feature | Default | Provides |

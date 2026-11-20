@@ -576,6 +576,7 @@ version = "0.0.1"
 dependencies = [
  "aws-config",
  "aws-sdk-bedrockagentcore",
+ "aws-smithy-http-client",
  "aws-smithy-mocks",
  "aws-types",
  "axum",
