@@ -21,6 +21,8 @@ runtime = [
     "dep:serde_json",
     "tokio/net",
     "tokio/signal",
+    "tokio/sync",
+    "tokio/time",
     "dep:tracing",
 ]
 
