@@ -1,25 +1,50 @@
+# The feature sets that must build on their own: the default (runtime and
+# identity), neither, and each one alone.
+runtime := "--no-default-features --features runtime"
+identity := "--no-default-features --features identity"
 image := "agentcore-rust-sdk-test-agent:local"
 revision := `git rev-parse HEAD`
 rust_version := `rustc --version | cut -d' ' -f2`
 
 build:
     cargo build --all-targets --locked
+    cargo build --all-targets --no-default-features --locked
+    cargo build --all-targets {{runtime}} --locked
+    cargo build --all-targets {{identity}} --locked
 
 test:
     cargo test --all-targets --locked
     cargo test --doc --locked
     cargo test --doc --no-default-features --locked
     cargo test --lib --no-default-features --locked
+    cargo test --doc {{runtime}} --locked
+    cargo test --lib {{runtime}} --locked
+    cargo test --doc {{identity}} --locked
+    cargo test --lib {{identity}} --locked
 
-# Format, lint and documentation checks.
+# Format, lint, documentation and dependency checks.
 check:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
-    cargo clippy --no-default-features --locked -- -D warnings
+    cargo clippy --all-targets --no-default-features --locked -- -D warnings
+    cargo clippy --all-targets {{runtime}} --locked -- -D warnings
+    cargo clippy --all-targets {{identity}} --locked -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc {{runtime}} --no-deps --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc {{identity}} --no-deps --locked
+    just no-dependency 'aws-' {{runtime}}
+    just no-dependency 'axum' {{identity}}
+    just no-dependency 'aws-|axum|hyper' --no-default-features
     cargo fmt --check --manifest-path integration/Cargo.toml
     cargo clippy --all-targets --all-features --locked --manifest-path integration/Cargo.toml -- -D warnings
+
+# Fail when a dependency of the library, built with the given features, matches
+# `pattern`, and when the dependency tree cannot be read.
+[private]
+no-dependency pattern *features:
+    @tree=$(cargo tree --locked --edges normal --prefix none {{features}}) \
+        && ! echo "$tree" | grep -E '^({{pattern}})'
 
 # Build the test agent image. AgentCore Runtime needs linux/arm64.
 image platform="linux/arm64" coverage="0":

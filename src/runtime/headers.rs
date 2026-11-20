@@ -2,13 +2,13 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 
 use crate::{
     RequestContext,
-    context::{RequestContextBuilder, WorkloadAccessToken},
+    context::{RequestContextBuilder, WORKLOAD_ACCESS_TOKEN_HEADER as WORKLOAD_ACCESS_TOKEN, WorkloadAccessToken},
     tasks::AsyncTasks,
 };
 
 const SESSION_ID: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
 const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
-const WORKLOAD_ACCESS_TOKEN: &str = "x-amz-bedrock-agentcore-identity-wat";
+/// Read only when the canonical header is absent.
 const LEGACY_WORKLOAD_ACCESS_TOKEN: &str = "workloadaccesstoken";
 const OAUTH2_CALLBACK_URL: &str = "oauth2callbackurl";
 const CUSTOM_PREFIX: &str = "x-amzn-bedrock-agentcore-runtime-custom-";

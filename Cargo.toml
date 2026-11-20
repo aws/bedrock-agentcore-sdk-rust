@@ -12,7 +12,8 @@ categories = ["api-bindings"]
 exclude = ["/integration", "/.github", "/codecov.yml"]
 
 [features]
-default = ["runtime"]
+default = ["runtime", "identity"]
+identity = ["dep:aws-sdk-bedrockagentcore", "dep:aws-types"]
 runtime = [
     "dep:axum",
     "dep:futures-core",
@@ -27,6 +28,8 @@ runtime = [
 ]
 
 [dependencies]
+aws-sdk-bedrockagentcore = { version = "1.87", optional = true }
+aws-types = { version = "1", optional = true }
 futures-core = { version = "0.3", optional = true }
 http = "1"
 http-body = { version = "1", optional = true }
@@ -38,6 +41,9 @@ tracing = { version = "0.1", optional = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-bedrockagentcore = { version = "1.87", features = ["test-util"] }
+aws-smithy-mocks = "0.3"
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json"] }
@@ -48,6 +54,11 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid = "1"
+
+[[example]]
+name = "api-key"
+path = "examples/api_key.rs"
+required-features = ["runtime", "identity"]
 
 [[example]]
 name = "custom-routes"

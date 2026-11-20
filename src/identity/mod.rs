@@ -1,0 +1,186 @@
+//! Credentials from AgentCore Identity for the services an agent calls.
+//!
+//! An [`IdentityClient`] asks AgentCore Identity for a credential of a credential
+//! provider. Each request names the provider and carries the workload access token of
+//! the invocation, which says on whose behalf the agent acts.
+//!
+//! ```no_run
+//! use bedrock_agentcore::identity::IdentityClient;
+//!
+//! async fn call_orders(identity: &IdentityClient) -> Result<(), bedrock_agentcore::Error> {
+//!     let key = identity.api_key("orders-api").send().await?;
+//!     // Pass `key.expose()` to the orders client where the request is made.
+//!     # let _ = key;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # One client for all requests
+//!
+//! Create the client once at startup and share it, or clone it: clones use the same
+//! connection pool. The client holds no token. Each operation reads the workload
+//! access token when it is sent:
+//!
+//! 1. The token given to the operation with `.workload_access_token(..)`.
+//! 2. Otherwise the token of the ambient [request context](crate::context).
+//!
+//! Inside a handler of the runtime server the second case needs no code. The ambient
+//! context also covers the items of a streamed response. A task started with
+//! `tokio::spawn` does not inherit it: wrap its future in
+//! [`context::scope`](crate::context::scope), or give the operation a token. Outside
+//! AgentCore Runtime, for example in local development, give the operation a token.
+//!
+//! An operation without a usable token fails with
+//! [`ErrorKind::MissingWorkloadToken`] before
+//! any request is made.
+//!
+//! # Secrets
+//!
+//! Credentials are returned in types such as [`ApiKey`], whose `Debug` output never
+//! contains the value. Read the value with `expose()` where it is used, and keep it
+//! out of logs. See [`Error`] for the source of a failed operation.
+
+use std::fmt;
+
+use aws_sdk_bedrockagentcore::{
+    Client,
+    config::http::HttpResponse,
+    error::{ProvideErrorMetadata, SdkError},
+    operation::RequestId,
+};
+use aws_types::SdkConfig;
+
+use crate::{Error, ErrorKind, RequestContext, context::WorkloadAccessToken};
+
+mod api_key;
+#[cfg(test)]
+mod tests;
+
+pub use api_key::{ApiKey, ApiKeyBuilder};
+
+/// Defines a credential type that follows [`WorkloadAccessToken`]: an owned string
+/// that `Debug` never prints.
+macro_rules! secret {
+    ($(#[$attribute:meta])* $name:ident) => {
+        $(#[$attribute])*
+        ///
+        /// Its `Debug` output never contains the value. Read the value with
+        /// [`expose`](Self::expose).
+        #[derive(Clone, PartialEq, Eq)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Wraps a value.
+            pub fn new(value: impl Into<String>) -> Self {
+                Self(value.into())
+            }
+
+            /// The value. Keep it out of logs.
+            pub fn expose(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("*** Sensitive Data Redacted ***")
+            }
+        }
+    };
+}
+use secret;
+
+/// A client of AgentCore Identity.
+///
+/// It is cheap to clone, and clones share one connection pool. See the
+/// [module documentation](self) for how an operation finds its workload access token.
+#[derive(Clone)]
+pub struct IdentityClient {
+    client: Client,
+}
+
+impl IdentityClient {
+    /// Creates a client from the AWS configuration of the application.
+    ///
+    /// Region, credentials, retries, timeouts and endpoint come from `config`. Load it
+    /// once at startup, for example with
+    /// `aws_config::load_defaults(BehaviorVersion::latest()).await`.
+    ///
+    /// A configuration without a region is accepted here. Each operation then fails
+    /// with [`ErrorKind::Service`] when it is sent.
+    ///
+    /// # Panics
+    ///
+    /// As `aws_sdk_bedrockagentcore::Client::new` does: when `config` has no behavior
+    /// version, no HTTP client, or no async sleep implementation while retries or
+    /// timeouts are enabled. `aws_config::load_defaults` sets all three.
+    pub fn new(config: &SdkConfig) -> Self {
+        Self::from_client(Client::new(config))
+    }
+
+    /// Creates a client that sends its requests through `client`, for example a
+    /// client with a custom configuration or a mocked client in a test.
+    pub fn from_client(client: Client) -> Self {
+        Self { client }
+    }
+
+    /// Starts a request for the API key of the credential provider `provider`.
+    pub fn api_key(&self, provider: impl Into<String>) -> ApiKeyBuilder {
+        ApiKeyBuilder::new(self.client.clone(), provider.into())
+    }
+}
+
+impl fmt::Debug for IdentityClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentityClient").finish_non_exhaustive()
+    }
+}
+
+/// The workload access token of one operation: `explicit` when the operation was given
+/// one, otherwise the token of `ctx`.
+///
+/// An explicit token is not replaced when it is empty. The operation fails instead,
+/// as in the TypeScript SDK.
+fn resolve_workload_access_token(
+    explicit: Option<WorkloadAccessToken>,
+    ctx: Option<&RequestContext>,
+) -> Result<WorkloadAccessToken, Error> {
+    explicit
+        .or_else(|| ctx.and_then(|ctx| ctx.workload_access_token().cloned()))
+        .filter(|token| !token.expose().is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::MissingWorkloadToken,
+                "A workload access token is required. Set .workload_access_token(..) to a nonempty token \
+                 or omit the setter to use a token from the request context.",
+            )
+        })
+}
+
+/// The error of a failed call of `operation`.
+///
+/// Its text names what the log of an agent needs to tell failures apart: the error
+/// code of the service and the request ID, or how the AWS SDK classifies a failure
+/// that has no code, such as `dispatch failure`. The message of the service and the
+/// response stay in the source, because they can hold more than that.
+fn service_error<E>(operation: &str, error: SdkError<E, HttpResponse>) -> Error
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    // An identifier, and not text that a response could carry in its place.
+    fn identifier(value: Option<&str>) -> Option<&str> {
+        value.filter(|value| {
+            (1..=128).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.:#".contains(&byte))
+        })
+    }
+    let mut message = match identifier(error.code()) {
+        Some(code) => format!("{operation} failed: {code}"),
+        // The `Display` text of an `SdkError` is one of five fixed phrases.
+        None => format!("{operation} failed: {error}"),
+    };
+    if let Some(request_id) = identifier(error.request_id()) {
+        message.push_str(&format!(" (request ID: {request_id})"));
+    }
+    Error::new(ErrorKind::Service, message).with_source(error)
+}

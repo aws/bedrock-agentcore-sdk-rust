@@ -22,6 +22,29 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
 
 The app serves `POST /invocations` and `GET /ping` on port 8080. [examples/echo.rs](examples/echo.rs) is a complete agent.
 
+## Get credentials from AgentCore Identity
+
+```rust
+use bedrock_agentcore::identity::IdentityClient;
+
+async fn call_orders(identity: &IdentityClient) -> Result<(), bedrock_agentcore::Error> {
+    let key = identity.api_key("orders-api").send().await?;
+    // Pass `key.expose()` to the orders client where the request is made.
+    Ok(())
+}
+```
+
+Create one `IdentityClient` at startup from the AWS configuration of the application. Inside an invocation, each request uses the workload access token that AgentCore Runtime sent with it. Elsewhere, give the request a token with `.workload_access_token(..)`. [examples/api_key.rs](examples/api_key.rs) is a complete agent.
+
+## Features
+
+| Feature | Default | Provides |
+| --- | --- | --- |
+| `runtime` | yes | The HTTP server for AgentCore Runtime. |
+| `identity` | yes | The client of AgentCore Identity. It depends on the AWS SDK for Rust. |
+
+Each feature can be used alone, for example `default-features = false, features = ["runtime"]` for an agent that does not use AgentCore Identity. With neither, the crate has no networking dependencies.
+
 ## Development
 
 ```sh

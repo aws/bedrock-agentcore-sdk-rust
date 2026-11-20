@@ -18,7 +18,9 @@ live = ["dep:aws-config", "dep:aws-sdk-bedrockagentcore"]
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
 aws-sdk-bedrockagentcore = { version = "1", optional = true }
 axum = { version = "0.8.9", default-features = false }
-bedrock-agentcore = { path = ".." }
+# The test agent hosts a runtime only. The `identity` feature would add the AWS SDK
+# and its TLS library to the agent image.
+bedrock-agentcore = { path = "..", default-features = false, features = ["runtime"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
 serde = { version = "1", features = ["derive"] }
