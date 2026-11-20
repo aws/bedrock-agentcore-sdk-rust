@@ -740,3 +740,476 @@ mod oauth2 {
         assert!(!debug.contains("SECRET"));
     }
 }
+
+mod propagation {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    use aws_sdk_bedrockagentcore::{
+        Config,
+        config::{
+            ConfigBag, Intercept, Layer, Region, RuntimeComponents, SharedHttpClient,
+            interceptors::{BeforeTransmitInterceptorContextMut, InterceptorContext},
+            retry::RetryConfig,
+        },
+        error::{BoxError, DisplayErrorContext},
+        primitives::Blob,
+        types::{Content, Conversational, PayloadType, Role},
+    };
+    use aws_smithy_http_client::test_util::infallible_client_fn;
+    use aws_smithy_runtime_api::client::{
+        interceptors::context::Input,
+        orchestrator::{HttpRequest, Metadata},
+        runtime_components::RuntimeComponentsBuilder,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::context::WORKLOAD_ACCESS_TOKEN_HEADER as WAT_HEADER;
+
+    const SESSION_HEADER: &str = "x-amzn-bedrock-agentcore-runtime-session-id";
+    const ARN: &str = "arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/other-agent";
+
+    /// The requests that reached the HTTP client, without their bodies.
+    #[derive(Clone, Default)]
+    struct Sent(Arc<Mutex<Vec<http::Request<()>>>>);
+
+    impl Sent {
+        /// An HTTP client that records each request and answers with the next status
+        /// of `statuses`, and with `200` after those.
+        fn http_client(&self, statuses: &'static [u16]) -> SharedHttpClient {
+            let sent = self.clone();
+            infallible_client_fn(move |request| {
+                let mut requests = sent.0.lock().unwrap();
+                let status = statuses.get(requests.len()).copied().unwrap_or(200);
+                requests.push(request.map(|_| ()));
+                http::Response::builder().status(status).body("{}").unwrap()
+            })
+        }
+
+        fn config(&self) -> aws_sdk_bedrockagentcore::config::Builder {
+            Config::builder()
+                .with_test_defaults_v2()
+                .region(Region::new("us-west-2"))
+                .http_client(self.http_client(&[]))
+        }
+
+        fn identity(&self) -> IdentityClient {
+            IdentityClient::from_client(Client::from_conf(self.config().build()))
+        }
+
+        fn take(&self) -> Vec<http::Request<()>> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+
+        /// The values of the workload access token header of the only request.
+        fn tokens(&self) -> Vec<String> {
+            let [request] = &self.take()[..] else { panic!("one request") };
+            request.headers().get_all(WAT_HEADER).iter().map(|value| value.to_str().unwrap().to_owned()).collect()
+        }
+    }
+
+    // The replies are not valid for these operations. Only the requests matter.
+    async fn invoke_runtime(client: &Client, session: &str) {
+        let _ = client
+            .invoke_agent_runtime()
+            .agent_runtime_arn(ARN)
+            .runtime_session_id(session)
+            .payload(Blob::new("{}"))
+            .send()
+            .await;
+    }
+
+    async fn invoke_code_interpreter(client: &Client) {
+        let _ = client.invoke_code_interpreter().code_interpreter_identifier("aws.codeinterpreter.v1").send().await;
+    }
+
+    async fn create_event(client: &Client) {
+        let _ = client
+            .create_event()
+            .memory_id("memory-1234567890")
+            .actor_id("actor")
+            .event_timestamp(aws_sdk_bedrockagentcore::primitives::DateTime::from_secs(0))
+            .payload(PayloadType::Conversational(
+                Conversational::builder().content(Content::Text("hello".to_owned())).role(Role::User).build().unwrap(),
+            ))
+            .send()
+            .await;
+    }
+
+    /// Sets the header early in the operation, as a caller's own code could.
+    #[derive(Debug)]
+    struct Supplies(&'static str);
+
+    impl Intercept for Supplies {
+        fn name(&self) -> &'static str {
+            "Supplies"
+        }
+
+        fn modify_before_retry_loop(
+            &self,
+            context: &mut BeforeTransmitInterceptorContextMut<'_>,
+            _runtime_components: &RuntimeComponents,
+            _cfg: &mut ConfigBag,
+        ) -> Result<(), BoxError> {
+            context.request_mut().headers_mut().insert(WAT_HEADER, self.0);
+            Ok(())
+        }
+    }
+
+    fn assert_wat_is_signed(request: &http::Request<()>) {
+        let authorization = request.headers()["authorization"].to_str().unwrap();
+        let (_, signed) = authorization.split_once("SignedHeaders=").expect("SigV4 signed headers");
+        let (signed, _) = signed.split_once(',').expect("SigV4 signature after the signed headers");
+        assert!(signed.split(';').any(|name| name == WAT_HEADER), "WAT header must be signed");
+    }
+
+    #[tokio::test]
+    async fn invocations_carry_the_signed_token_and_other_operations_do_not() {
+        let sent = Sent::default();
+        let from_client = sent.identity();
+        let sdk_config = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-west-2"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+            .http_client(sent.http_client(&[]))
+            .build();
+        let from_config = IdentityClient::new(&sdk_config);
+
+        for identity in [from_client, from_config] {
+            context::scope(ctx("AMBIENT-WAT"), async {
+                invoke_code_interpreter(identity.data_plane()).await;
+                invoke_runtime(identity.data_plane(), "session").await;
+                create_event(identity.data_plane()).await;
+            })
+            .await;
+            let [interpreter, runtime, event] = &sent.take()[..] else { panic!("three requests") };
+            for invocation in [interpreter, runtime] {
+                assert_eq!(invocation.headers()[WAT_HEADER], "AMBIENT-WAT", "{}", invocation.uri());
+                assert_wat_is_signed(invocation);
+            }
+            assert!(!event.headers().contains_key(WAT_HEADER), "{:?}", event.headers());
+        }
+    }
+
+    #[tokio::test]
+    async fn per_call_override_is_signed_and_the_next_invocation_uses_the_context_token() {
+        let sent = Sent::default();
+        let identity = sent.identity();
+        let invoke = identity.data_plane().invoke_agent_runtime().agent_runtime_arn(ARN).payload(Blob::new("{}"));
+
+        context::scope(ctx("AMBIENT-WAT"), async {
+            let _ = invoke
+                .clone()
+                .customize()
+                .mutate_request(|request| {
+                    let headers = request.headers_mut();
+                    assert!(headers.get(WAT_HEADER) == Some("AMBIENT-WAT"), "forwarding must run first");
+                    assert!(headers.get("authorization").is_none(), "signing must run after customization");
+                    headers.insert(WAT_HEADER, "OVERRIDE-WAT");
+                })
+                .send()
+                .await;
+            let _ = invoke.send().await;
+        })
+        .await;
+
+        let [customized, ordinary] = &sent.take()[..] else { panic!("expected two invocations") };
+        for (request, expected) in [(customized, "OVERRIDE-WAT"), (ordinary, "AMBIENT-WAT")] {
+            assert!(request.headers().get_all(WAT_HEADER).iter().eq([expected]), "expected exactly one WAT value");
+            assert_wat_is_signed(request);
+        }
+    }
+
+    #[tokio::test]
+    async fn header_is_replaced_by_a_token_of_the_context_and_kept_without_one() {
+        let sent = Sent::default();
+        let plain = sent.identity();
+        let supplied =
+            IdentityClient::from_client(Client::from_conf(sent.config().interceptor(Supplies("SUPPLIED")).build()));
+        let no_token = RequestContext::builder("session").build();
+
+        context::scope(ctx("AMBIENT-WAT"), invoke_runtime(supplied.data_plane(), "s")).await;
+        assert_eq!(sent.tokens(), ["AMBIENT-WAT"], "one value, of the context");
+
+        // Outside a context, and in contexts without a usable token.
+        invoke_runtime(supplied.data_plane(), "s").await;
+        assert_eq!(sent.tokens(), ["SUPPLIED"]);
+        for ctx in [no_token, ctx("")] {
+            context::scope(ctx.clone(), invoke_runtime(supplied.data_plane(), "s")).await;
+            assert_eq!(sent.tokens(), ["SUPPLIED"]);
+            context::scope(ctx, invoke_runtime(plain.data_plane(), "s")).await;
+            assert_eq!(sent.tokens(), [""; 0]);
+        }
+        // A spawned task has no context unless it is given one.
+        context::scope(ctx("AMBIENT-WAT"), async {
+            let client = plain.data_plane().clone();
+            tokio::spawn(async move { invoke_runtime(&client, "s").await }).await.unwrap();
+        })
+        .await;
+        assert_eq!(sent.tokens(), [""; 0]);
+    }
+
+    /// The rule itself, for operations and states that a client cannot produce.
+    #[test]
+    fn rule_selects_operations_by_the_invoke_prefix_of_their_name() {
+        let headers_after = |operation: Option<&'static str>| {
+            let mut bag = ConfigBag::base();
+            if let Some(operation) = operation {
+                let mut layer = Layer::new("test");
+                layer.store_put(Metadata::new(operation, "bedrock-agentcore"));
+                bag.push_layer(layer);
+            }
+            let mut context = InterceptorContext::new(Input::doesnt_matter());
+            context.enter_serialization_phase();
+            let _ = context.take_input();
+            context.set_request(HttpRequest::empty());
+            context.enter_before_transmit_phase();
+            let components = RuntimeComponentsBuilder::for_tests().build().unwrap();
+            WatPropagation::new().modify_before_signing(&mut (&mut context).into(), &components, &mut bag).unwrap();
+            context.request().unwrap().headers().get(WAT_HEADER).map(str::to_owned)
+        };
+        let _scope = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let cases = [
+            (Some("InvokeAgentRuntime"), true),
+            (Some("InvokeBrowser"), true),
+            (Some("InvokeAnOperationOfALaterVersion"), true),
+            (Some("CreateEvent"), false),
+            (Some("GetResourceApiKey"), false),
+            (Some("invokeLowercase"), false),
+            (None, false),
+        ];
+        for (operation, forwarded) in cases {
+            let header = _scope.block_on(context::scope(ctx("AMBIENT-WAT"), async { headers_after(operation) }));
+            assert_eq!(header.as_deref(), forwarded.then_some("AMBIENT-WAT"), "{operation:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_that_is_not_a_header_value_fails_the_operation_without_showing_it() {
+        let sent = Sent::default();
+        let identity = sent.identity();
+        let error = context::scope(ctx("SENTINEL\nWAT"), async {
+            identity.data_plane().invoke_agent_runtime().agent_runtime_arn(ARN).payload(Blob::new("{}")).send().await
+        })
+        .await
+        .unwrap_err();
+        let text = format!("{error:?} {}", DisplayErrorContext(&error));
+        assert!(text.contains("the workload access token is not a valid HTTP header value"), "{text}");
+        assert!(!text.contains("SENTINEL"), "{text}");
+        assert!(sent.take().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_attempt_of_a_retried_invocation_carries_the_token() {
+        let sent = Sent::default();
+        let config = sent
+            .config()
+            .http_client(sent.http_client(&[500, 500]))
+            .retry_config(RetryConfig::standard().with_max_attempts(3));
+        let identity = IdentityClient::from_client(Client::from_conf(config.build()));
+        context::scope(ctx("AMBIENT-WAT"), invoke_runtime(identity.data_plane(), "s")).await;
+        let attempts = sent.take();
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts.iter().all(|attempt| attempt.headers()[WAT_HEADER] == "AMBIENT-WAT"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_invocations_of_one_client_carry_the_token_of_their_own_context() {
+        let sent = Sent::default();
+        let identity = sent.identity();
+        let tasks: Vec<_> = (0..32)
+            .map(|i| {
+                let identity = identity.clone();
+                let name = format!("caller-{i}-padded-to-the-length-of-a-session-id");
+                tokio::spawn(context::scope(ctx(&name), async move {
+                    tokio::task::yield_now().await;
+                    invoke_runtime(identity.data_plane(), &name).await;
+                }))
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let requests = sent.take();
+        assert_eq!(requests.len(), 32);
+        for request in requests {
+            assert_eq!(request.headers()[WAT_HEADER], request.headers()[SESSION_HEADER]);
+        }
+    }
+
+    #[tokio::test]
+    async fn interceptor_is_added_once_and_the_configuration_of_the_client_is_kept() {
+        let sent = Sent::default();
+        let installed = |client: &Client| {
+            client.config().interceptors().filter(|interceptor| interceptor.name().ends_with("WatPropagation")).count()
+        };
+        let original = Client::from_conf(sent.config().interceptor(Supplies("SUPPLIED")).build());
+        assert_eq!(installed(&original), 0);
+
+        let identity = IdentityClient::from_client(original);
+        let again = IdentityClient::from_client(identity.data_plane().clone());
+        let own =
+            IdentityClient::from_client(Client::from_conf(sent.config().interceptor(WatPropagation::new()).build()));
+        for identity in [&identity, &again, &own, &identity.clone()] {
+            assert_eq!(installed(identity.data_plane()), 1);
+        }
+        // The interceptor of the original client still runs, on the same HTTP client.
+        invoke_runtime(again.data_plane(), "s").await;
+        assert_eq!(sent.tokens(), ["SUPPLIED"]);
+        // The operations of this crate use the same client.
+        let _ = again.api_key("orders").workload_access_token(token("WAT")).send().await;
+        assert_eq!(sent.take().len(), 1);
+    }
+
+    /// Serves HTTP/1.1 with keep-alive. Every reply is a `GetResourceApiKey` output
+    /// whose key is the number of the connection that the request arrived on.
+    async fn connection_numbering_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut connection = 0;
+            loop {
+                connection += 1;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut received = Vec::new();
+                    let mut buffer = [0; 4096];
+                    loop {
+                        // One request: its head, then a body of `content-length` bytes.
+                        let head_end = loop {
+                            if let Some(at) = received.windows(4).position(|window| window == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                            match stream.read(&mut buffer).await {
+                                Ok(read) if read > 0 => received.extend_from_slice(&buffer[..read]),
+                                _ => return,
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&received[..head_end]).to_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |value| value.trim().parse().unwrap());
+                        while received.len() < head_end + length {
+                            match stream.read(&mut buffer).await {
+                                Ok(read) if read > 0 => received.extend_from_slice(&buffer[..read]),
+                                _ => return,
+                            }
+                        }
+                        received.drain(..head_end + length);
+                        let body = format!(r#"{{"apiKey":"{connection}"}}"#);
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    /// The connection that a request of `client` arrives on.
+    async fn connection_of(client: &Client) -> String {
+        client
+            .get_resource_api_key()
+            .resource_credential_provider_name("orders")
+            .workload_identity_token("WAT")
+            .send()
+            .await
+            .unwrap()
+            .api_key
+    }
+
+    async fn connection_of_identity(identity: &IdentityClient) -> String {
+        identity.api_key("orders").workload_access_token(token("WAT")).send().await.unwrap().expose().to_owned()
+    }
+
+    #[tokio::test]
+    async fn wrapped_client_reuses_the_connection_of_the_original_client() {
+        let endpoint = connection_numbering_server().await;
+        let config = || {
+            Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-west-2"))
+                .credentials_provider(Credentials::for_tests())
+                .endpoint_url(&endpoint)
+        };
+
+        // An HTTP client that was set on the configuration is shared with the new client.
+        let explicit =
+            Client::from_conf(config().http_client(aws_smithy_http_client::Builder::new().build_http()).build());
+        let first = connection_of(&explicit).await;
+        let identity = IdentityClient::from_client(explicit.clone());
+        assert_eq!(connection_of_identity(&identity).await, first);
+        assert_eq!(connection_of_identity(&identity.clone()).await, first);
+        assert_eq!(connection_of(identity.data_plane()).await, first);
+        assert_eq!(connection_of(&explicit).await, first);
+
+        // The default HTTP client: a client that already has the interceptor is not rebuilt.
+        let prepared = Client::from_conf(config().interceptor(WatPropagation::new()).build());
+        let second = connection_of(&prepared).await;
+        assert_ne!(second, first);
+        let identity = IdentityClient::from_client(prepared.clone());
+        assert_eq!(connection_of_identity(&identity).await, second);
+        assert_eq!(connection_of_identity(&identity.clone()).await, second);
+        assert_eq!(connection_of(&prepared).await, second);
+    }
+
+    /// Collects what the tracing subscriber of a test writes.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the dependencies log about an invocation that carries `SENTINEL-WAT`.
+    async fn log_of_an_invocation(level: tracing::Level) -> String {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let endpoint = connection_numbering_server().await;
+        let config = Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-west-2"))
+            .credentials_provider(Credentials::for_tests())
+            .endpoint_url(&endpoint)
+            .build();
+        let identity = IdentityClient::from_client(Client::from_conf(config));
+        context::scope(ctx("SENTINEL-WAT"), invoke_runtime(identity.data_plane(), "s")).await;
+        String::from_utf8(std::mem::take(&mut log.0.lock().unwrap())).unwrap()
+    }
+
+    /// At `TRACE`, `aws_sigv4` and `aws_smithy_runtime` print the request with its
+    /// headers. That is theirs to change, so this test does not pin it.
+    #[tokio::test]
+    async fn dependencies_do_not_log_the_token_at_debug_and_above() {
+        for level in [tracing::Level::INFO, tracing::Level::DEBUG] {
+            let log = log_of_an_invocation(level).await;
+            assert!(!log.contains("SENTINEL"), "{level}: {log}");
+        }
+        assert!(
+            log_of_an_invocation(tracing::Level::DEBUG).await.contains("InvokeAgentRuntime"),
+            "the log is captured"
+        );
+    }
+}

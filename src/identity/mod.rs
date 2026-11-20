@@ -38,6 +38,30 @@
 //! [`ErrorKind::MissingWorkloadToken`] before
 //! any request is made.
 //!
+//! # Calling other AgentCore services for the same user
+//!
+//! [`IdentityClient::data_plane`] is the generated AgentCore client. By default,
+//! its `Invoke*` operations carry the workload access token of the current
+//! invocation. An agent that invokes another agent, or a tool such as Code
+//! Interpreter, then does so for the same user:
+//!
+//! ```no_run
+//! # use bedrock_agentcore::identity::IdentityClient;
+//! # async fn example(identity: &IdentityClient) -> Result<(), Box<dyn std::error::Error>> {
+//! let reply = identity
+//!     .data_plane()
+//!     .invoke_agent_runtime()
+//!     .agent_runtime_arn("arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/other-agent")
+//!     .payload(r#"{"prompt": "hello"}"#.as_bytes().into())
+//!     .send()
+//!     .await?;
+//! # let _ = reply;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See [`WatPropagation`] for the rule and for a client that you build yourself.
+//!
 //! # Secrets
 //!
 //! Credentials are returned in [`ApiKey`] and [`AccessToken`], whose `Debug` output never
@@ -59,11 +83,13 @@ use crate::{Error, ErrorKind, RequestContext, context::WorkloadAccessToken};
 mod api_key;
 mod oauth2;
 mod poller;
+mod propagation;
 #[cfg(test)]
 mod tests;
 
 pub use api_key::{ApiKey, ApiKeyBuilder};
 pub use oauth2::{AccessToken, AuthFlow, AuthorizationUrl, Oauth2TokenBuilder};
+pub use propagation::WatPropagation;
 
 /// Defines a credential type that follows [`WorkloadAccessToken`]: an owned string
 /// that `Debug` never prints.
@@ -109,7 +135,8 @@ pub struct IdentityClient {
 impl IdentityClient {
     /// Creates a client from the AWS configuration of the application.
     ///
-    /// Region, credentials, retries, timeouts and endpoint come from `config`. Load it
+    /// Region, credentials, retries, timeouts and endpoint come from `config`, for the
+    /// requests of this client and for [`data_plane`](Self::data_plane). Load it
     /// once at startup, for example with
     /// `aws_config::load_defaults(BehaviorVersion::latest()).await`.
     ///
@@ -122,13 +149,35 @@ impl IdentityClient {
     /// version, no HTTP client, or no async sleep implementation while retries or
     /// timeouts are enabled. `aws_config::load_defaults` sets all three.
     pub fn new(config: &SdkConfig) -> Self {
-        Self::from_client(Client::new(config))
+        let config = aws_sdk_bedrockagentcore::config::Builder::from(config).interceptor(WatPropagation::new());
+        Self { client: Client::from_conf(config.build()) }
     }
 
     /// Creates a client that sends its requests through `client`, for example a
     /// client with a custom configuration or a mocked client in a test.
+    ///
+    /// The configuration of `client` is kept, with its interceptors, runtime plugins,
+    /// credentials and endpoint, and [`WatPropagation`] is added to it.
+    ///
+    /// # Connection pool
+    ///
+    /// Adding the interceptor builds a new generated client from the configuration of
+    /// `client`. An HTTP client that was set on that configuration is shared, so both
+    /// clients use its connection pool. Without one, the new client gets a default
+    /// HTTP client of its own, and with it a new, empty pool. To keep the connections
+    /// of such a client, add [`WatPropagation`] when you build it: a client that
+    /// already has the interceptor is used as it is.
     pub fn from_client(client: Client) -> Self {
-        Self { client }
+        Self { client: WatPropagation::install(client) }
+    }
+
+    /// The generated AgentCore client of this `IdentityClient`, for the operations
+    /// that this crate does not wrap.
+    ///
+    /// By default, its `Invoke*` operations carry the current invocation's workload
+    /// access token. See [`WatPropagation`] to override the token for one call.
+    pub fn data_plane(&self) -> &Client {
+        &self.client
     }
 
     /// Starts a request for the API key of the credential provider `provider`.
