@@ -39,13 +39,7 @@ jobs:
           - name: Check
             command: just check
           - name: MSRV
-            command: |
-              msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-              rustup toolchain install "$msrv" --profile minimal
-              cargo "+$msrv" test --all-targets --locked
-              cargo "+$msrv" build --all-targets --no-default-features --locked
-              cargo "+$msrv" build --all-targets --no-default-features --features runtime --locked
-              cargo "+$msrv" build --all-targets --no-default-features --features identity --locked
+            command: just msrv
     steps:
       - uses: actions/checkout@v5
         with:
