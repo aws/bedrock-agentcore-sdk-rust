@@ -22,6 +22,57 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
 
 The app serves `POST /invocations` and `GET /ping` on port 8080. [examples/echo.rs](examples/echo.rs) is a complete agent.
 
+## Build warmup hook
+
+AgentCore Runtime can call the agent while it prepares it, so that sessions start faster. See [Configure lifecycle hooks](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-lifecycle-hooks.html). The hook needs platform version V2.
+
+```rust
+use bedrock_agentcore::runtime::{BedrockAgentCoreApp, WarmupHook};
+use serde_json::Value;
+
+async fn invoke(payload: Value) -> Result<Value, std::convert::Infallible> {
+    Ok(payload)
+}
+
+async fn load_model() -> Result<(), std::io::Error> {
+    // Load what every session needs in memory.
+    Ok(())
+}
+
+async fn read_startup_files() -> Result<(), std::io::Error> {
+    // Read the files that a session reads when it starts.
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), bedrock_agentcore::Error> {
+    BedrockAgentCoreApp::builder()
+        .invocation(invoke)
+        .warmup_hook(WarmupHook::new("/warmup").memory(load_model).disk(read_startup_files))
+        .build()?
+        .run()
+        .await
+}
+```
+
+The service sends two `POST` requests to the hook path and takes a snapshot of the agent between them. The `memory` handler runs before the snapshot, and what the process holds in memory when it returns is what every new session starts with. The `disk` handler runs after the snapshot, and the files that it reads become fast to read for new sessions. An `Err` from a handler fails the create or update of the agent runtime. Run blocking work with `tokio::task::spawn_blocking`, because the app must keep answering `GET /ping`.
+
+Set the same path as `hooksConfiguration` on `CreateAgentRuntime` or `UpdateAgentRuntime`, and leave `port` unset:
+
+```json
+{
+  "build": {
+    "warmup": {
+      "action": {
+        "httpPost": { "path": "/warmup" }
+      }
+    }
+  }
+}
+```
+
+[examples/warmup.rs](examples/warmup.rs) is a complete agent.
+
 ## Get credentials from AgentCore Identity
 
 ```rust

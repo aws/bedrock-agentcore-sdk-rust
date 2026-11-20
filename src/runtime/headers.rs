@@ -11,6 +11,7 @@ const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
 /// Read only when the canonical header is absent.
 const LEGACY_WORKLOAD_ACCESS_TOKEN: &str = "workloadaccesstoken";
 const OAUTH2_CALLBACK_URL: &str = "oauth2callbackurl";
+pub(crate) const WARMUP_TYPE: &str = "x-amzn-bedrock-agentcore-runtime-warmup-type";
 const CUSTOM_PREFIX: &str = "x-amzn-bedrock-agentcore-runtime-custom-";
 
 /// The first value of a header, when it is not empty and is visible ASCII text.
