@@ -98,6 +98,23 @@ Resources:
                 Effect: Allow
                 Action: logs:DescribeLogGroups
                 Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+              # The Identity actions of the test agent read the credentials of the
+              # run's providers with the workload access token of the invocation.
+              - Sid: ReadTestCredentials
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetResourceApiKey
+                  - bedrock-agentcore:GetResourceOauth2Token
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${FixturePrefix}*
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${FixturePrefix}*
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/${FixturePrefix}*
+              - Sid: ReadSecretsOfTestProviders
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*/${FixturePrefix}*
 
   FixturePolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -169,6 +186,7 @@ Resources:
               - bedrock-agentcore:GetAgentRuntime
               - bedrock-agentcore:GetAgentRuntimeEndpoint
               - bedrock-agentcore:InvokeAgentRuntime
+              - bedrock-agentcore:InvokeAgentRuntimeForUser
               - bedrock-agentcore:StopRuntimeSession
             Resource:
               - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${FixturePrefix}*
@@ -194,6 +212,88 @@ Resources:
               - logs:DeleteLogGroup
               - logs:FilterLogEvents
             Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${FixturePrefix}*
+          - Sid: CreateDefaultTokenVault
+            Effect: Allow
+            Action: bedrock-agentcore:CreateTokenVault
+            Resource: !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default
+          # The Identity resources of a run: an API key provider, an OAuth2 provider
+          # and a workload identity, all with the fixture prefix.
+          - Sid: ManageTestCredentialProviders
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:CreateApiKeyCredentialProvider
+              - bedrock-agentcore:CreateOauth2CredentialProvider
+              - bedrock-agentcore:DeleteApiKeyCredentialProvider
+              - bedrock-agentcore:DeleteOauth2CredentialProvider
+              - bedrock-agentcore:GetApiKeyCredentialProvider
+              - bedrock-agentcore:GetOauth2CredentialProvider
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${FixturePrefix}*
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/${FixturePrefix}*
+          # AgentCore Identity keeps the secret of a provider in Secrets Manager and
+          # manages it with the caller's permission.
+          - Sid: ManageSecretsOfTestProviders
+            Effect: Allow
+            Action:
+              - secretsmanager:CreateSecret
+              - secretsmanager:DeleteSecret
+              - secretsmanager:GetSecretValue
+              - secretsmanager:PutSecretValue
+            Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/*/${FixturePrefix}*
+          # The direct tests get a workload access token for the test user and read
+          # the credentials of the run's providers with it.
+          - Sid: UseTestWorkloadIdentities
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:GetResourceApiKey
+              - bedrock-agentcore:GetResourceOauth2Token
+              - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+              - bedrock-agentcore:GetWorkloadIdentity
+            Resource:
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${FixturePrefix}*
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/apikeycredentialprovider/${FixturePrefix}*
+              - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:token-vault/default/oauth2credentialprovider/${FixturePrefix}*
+          # The shared user pool behind the machine-to-machine provider. All runs
+          # use one pool, found by its name. A new pool must carry the repository
+          # tag, and only a pool with that tag can be read or changed.
+          - Sid: FindTheSharedUserPool
+            Effect: Allow
+            Action: cognito-idp:ListUserPools
+            Resource: "*"
+          - Sid: CreateTheSharedUserPool
+            Effect: Allow
+            Action: cognito-idp:CreateUserPool
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/repository: !Ref GitHubRepository
+                aws:RequestedRegion: !Ref AWS::Region
+          - Sid: TagTheSharedUserPool
+            Effect: Allow
+            Action: cognito-idp:TagResource
+            Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            Condition:
+              StringEquals:
+                aws:RequestTag/repository: !Ref GitHubRepository
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - repository
+          - Sid: SetUpTheSharedUserPool
+            Effect: Allow
+            Action:
+              - cognito-idp:CreateResourceServer
+              - cognito-idp:CreateUserPoolClient
+              - cognito-idp:CreateUserPoolDomain
+              - cognito-idp:DescribeUserPool
+              - cognito-idp:DescribeUserPoolClient
+              - cognito-idp:ListUserPoolClients
+            Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/repository: !Ref GitHubRepository
 
   GitHubRole:
     Type: AWS::IAM::Role

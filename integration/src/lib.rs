@@ -1,5 +1,8 @@
 //! Shared helpers for the integration tests.
 
+#[cfg(feature = "live")]
+pub mod identity_fixture;
+
 /// Reads a required setting. A missing setting fails the test: a skipped
 /// integration test must never look like a passing one.
 pub fn required_env(name: &str) -> String {

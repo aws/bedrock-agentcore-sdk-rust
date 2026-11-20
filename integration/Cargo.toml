@@ -12,11 +12,13 @@ publish = false
 # The agent loads the AWS configuration for its Identity actions. The live tests
 # also call the AWS SDK themselves, which is compiled for them only.
 [features]
-live = ["dep:aws-sdk-bedrockagentcore"]
+live = ["dep:aws-sdk-bedrockagentcore", "dep:aws-sdk-bedrockagentcorecontrol", "dep:aws-sdk-cognitoidentityprovider"]
 
 [dependencies]
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-bedrockagentcore = { version = "1", optional = true }
+aws-sdk-bedrockagentcorecontrol = { version = "1", optional = true }
+aws-sdk-cognitoidentityprovider = { version = "1", optional = true }
 axum = { version = "0.8.9", default-features = false }
 bedrock-agentcore = { path = "..", default-features = false, features = ["runtime", "identity"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -30,6 +32,15 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["time"] }
 uuid = { version = "1", features = ["v4"] }
+
+[[bin]]
+name = "identity-fixture"
+path = "src/bin/identity_fixture.rs"
+required-features = ["live"]
+
+[[test]]
+name = "identity"
+required-features = ["live"]
 
 [[test]]
 name = "live"

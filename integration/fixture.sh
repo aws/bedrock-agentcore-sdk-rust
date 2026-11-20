@@ -4,11 +4,13 @@
 #
 #   fixture.sh deploy   push $AGENT_IMAGE and create a runtime for it
 #   fixture.sh logs     print the agent logs of the fixture in the manifest
-#   fixture.sh cleanup  delete everything recorded in the manifest, without waiting
+#   fixture.sh cleanup  delete everything recorded in the manifests, without waiting
 #                       for the runtime to be gone
 #
 # Every created resource is written to $FIXTURE_MANIFEST at once, so cleanup
-# works after a partial deploy. Requires aws, docker and jq.
+# works after a partial deploy. The Identity resources of the run are created by
+# the identity-fixture binary, which records them in $IDENTITY_MANIFEST the same
+# way. Requires aws, docker and jq.
 set -euo pipefail
 
 PREFIX=rustsdk_ci_
@@ -18,6 +20,7 @@ IDLE_TIMEOUT_SECONDS=60
 # The one custom request header that the runtime forwards to the test agent.
 CUSTOM_HEADER=X-Amzn-Bedrock-AgentCore-Runtime-Custom-Test
 MANIFEST=${FIXTURE_MANIFEST:-fixture-manifest.json}
+IDENTITY_MANIFEST=${IDENTITY_MANIFEST:-identity-manifest.json}
 READY_DEADLINE_SECONDS=${READY_DEADLINE_SECONDS:-600}
 FIXTURE_TTL_SECONDS=${FIXTURE_TTL_SECONDS:-10800}
 FIXTURE_REPOSITORY=${FIXTURE_REPOSITORY:-${GITHUB_REPOSITORY:-}}
@@ -128,9 +131,56 @@ find_interrupted_create() {
   jq -r '.[0].agentRuntimeId' <<<"$matches"
 }
 
+# Cleanup also runs after an interrupted create or after the lifecycle tests
+# have already removed a resource. Retry conflicts while deletion settles.
+delete_identity_resource() {
+  local command=$1 name=$2 attempt
+  for attempt in 1 2 3 4; do
+    if control "$command" --name "$name" >/dev/null 2>"$IDENTITY_MANIFEST.err" \
+      || grep -q ResourceNotFoundException "$IDENTITY_MANIFEST.err"; then
+      echo "deleted $name"
+      return 0
+    fi
+    if ! grep -Eq 'ConflictException|ThrottlingException|InternalServerException' "$IDENTITY_MANIFEST.err" || [ "$attempt" = 4 ]; then
+      cat "$IDENTITY_MANIFEST.err" >&2
+      return 1
+    fi
+    sleep "$attempt"
+  done
+}
+
+# Accept only names derived from this run's owner and a known fixture suffix.
+cleanup_identity() {
+  [ -f "$IDENTITY_MANIFEST" ] || { echo "no manifest at $IDENTITY_MANIFEST: no Identity resource was recorded"; return 0; }
+  local owner key command suffix name failed=0
+  owner=$(jq -er '.owner | select(type == "string" and test("^[a-zA-Z0-9_]+$"))' "$IDENTITY_MANIFEST") || return 1
+  if [ -n "${FIXTURE_OWNER:-}" ] && [ "$owner" != "$FIXTURE_OWNER" ]; then
+    echo "Identity manifest belongs to another fixture owner" >&2
+    return 1
+  fi
+  while read -r key command suffix; do
+    name=$(jq -r --arg key "$key" '.[$key] // empty' "$IDENTITY_MANIFEST") || return 1
+    [ -n "$name" ] || continue
+    if [ "$name" != "${PREFIX}${owner}_${suffix}" ]; then
+      echo "unexpected Identity resource name for $key" >&2
+      failed=1
+      continue
+    fi
+    delete_identity_resource "$command" "$name" || failed=1
+  done <<'RESOURCES'
+api_key_provider delete-api-key-credential-provider key
+lifecycle_api_key_provider delete-api-key-credential-provider lifekey
+oauth2_provider delete-oauth2-credential-provider m2m
+workload_identity delete-workload-identity direct
+lifecycle_workload_identity delete-workload-identity life
+RESOURCES
+  return "$failed"
+}
+
 cleanup() {
-  [ -f "$MANIFEST" ] || { echo "no manifest at $MANIFEST: nothing was created"; return 0; }
   local id tag name failed=0
+  cleanup_identity || failed=1
+  [ -f "$MANIFEST" ] || { echo "no manifest at $MANIFEST: no runtime was created"; return "$failed"; }
   id=$(recorded runtime_id)
   tag=$(recorded image_tag)
   name=$(recorded runtime_name)
