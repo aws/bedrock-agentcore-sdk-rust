@@ -1,16 +1,17 @@
 //! The agent that the container and live tests deploy. Without an `action` it
 //! echoes the request and reports its context and the commit it was built from.
 //! The other actions produce the replies that the tests need to observe through
-//! AgentCore Runtime.
+//! AgentCore Runtime. The Identity actions get a credential and reply with a boolean.
 
 use std::{
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aws_config::{BehaviorVersion, timeout::TimeoutConfig};
 use axum::{
     Router,
     extract::Request as HttpRequest,
@@ -19,6 +20,7 @@ use axum::{
 };
 use bedrock_agentcore::{
     RequestContext, context,
+    identity::{AuthFlow, IdentityClient},
     runtime::{BedrockAgentCoreApp, Response},
 };
 use futures_util::stream;
@@ -55,6 +57,11 @@ enum Action {
     Jobs,
     #[cfg(coverage)]
     Coverage,
+    /// Get the API key of `provider` and reply whether it equals `expected`.
+    ApiKey,
+    /// Get a machine-to-machine token of `provider` for `scopes` and reply whether
+    /// one arrived.
+    Oauth2M2m,
     Fail,
     Panic,
 }
@@ -68,6 +75,14 @@ struct Request {
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// One Identity client for all invocations. It holds no token: each action uses the
+/// workload access token of its own invocation.
+static IDENTITY: OnceLock<IdentityClient> = OnceLock::new();
+
+fn identity() -> &'static IdentityClient {
+    IDENTITY.get().expect("the Identity client is set before the server starts")
+}
 
 /// The number of streams whose source has not been dropped yet.
 static PRODUCERS: AtomicUsize = AtomicUsize::new(0);
@@ -162,6 +177,21 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
         })),
         #[cfg(coverage)]
         Action::Coverage => Response::json(coverage_snapshot()?),
+        // The replies of the Identity actions are booleans. The credential stays in the agent.
+        Action::ApiKey => {
+            let text =
+                |name: &'static str| field(name).and_then(Value::as_str).ok_or(format!("{name} must be a string"));
+            let key = identity().api_key(text("provider")?).send().await?;
+            Response::json(json!({ "matches": key.expose() == text("expected")? }))
+        }
+        Action::Oauth2M2m => {
+            let provider = field("provider").and_then(Value::as_str).ok_or("provider must be a string")?;
+            let scopes = field("scopes").and_then(Value::as_array).ok_or("scopes must be a list")?;
+            let scopes = scopes.iter().filter_map(Value::as_str);
+            let request = identity().oauth2_token(provider, AuthFlow::M2m).scopes(scopes);
+            let token = request.send().await?;
+            Response::json(json!({ "has_token": !token.expose().is_empty() }))
+        }
         Action::Fail => return Err("deliberate failure".into()),
         Action::Panic => panic!("deliberate panic"),
     })
@@ -200,6 +230,11 @@ async fn mark_reply(request: HttpRequest, next: Next) -> axum::response::Respons
 #[tokio::main]
 async fn main() -> Result<(), bedrock_agentcore::Error> {
     tracing_subscriber::fmt().with_ansi(false).init();
+    // Region and credentials come from the environment of the runtime. A call that
+    // cannot be made fails within this time instead of holding its invocation.
+    let timeouts = TimeoutConfig::builder().operation_timeout(Duration::from_secs(20)).build();
+    let aws = aws_config::defaults(BehaviorVersion::latest()).timeout_config(timeouts).load().await;
+    IDENTITY.get_or_init(|| IdentityClient::new(&aws));
     // The app is composed: it has a route of its own next to the routes of the SDK.
     let routes = Router::new().route("/version", get(version));
     // The defaults are a 1 MiB body limit, a 30 second heartbeat and a 30 second

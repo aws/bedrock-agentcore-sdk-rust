@@ -13,7 +13,7 @@ exclude = ["/integration", "/.github", "/codecov.yml"]
 
 [features]
 default = ["runtime", "identity"]
-identity = ["dep:aws-sdk-bedrockagentcore", "dep:aws-types", "tokio/time"]
+identity = ["dep:aws-sdk-bedrockagentcore", "dep:aws-smithy-runtime-api", "dep:aws-types", "tokio/time"]
 runtime = [
     "dep:axum",
     "dep:futures-core",
@@ -31,6 +31,7 @@ runtime = [
 
 [dependencies]
 aws-sdk-bedrockagentcore = { version = "1.87", optional = true }
+aws-smithy-runtime-api = { version = "1", features = ["client"], optional = true }
 aws-types = { version = "1", optional = true }
 futures-core = { version = "0.3", optional = true }
 http = "1"
@@ -49,6 +50,7 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-bedrockagentcore = { version = "1.87", features = ["test-util"] }
 aws-smithy-http-client = { version = "1", features = ["test-util"] }
 aws-smithy-mocks = "0.3"
+aws-smithy-runtime-api = { version = "1", features = ["client", "test-util"] }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "json"] }
@@ -102,3 +104,7 @@ required-features = ["runtime"]
 [[test]]
 name = "logging"
 required-features = ["runtime"]
+
+[[test]]
+name = "identity"
+required-features = ["runtime", "identity"]

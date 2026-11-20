@@ -9,18 +9,18 @@ publish = false
 
 [workspace]
 
-# The live tests need the AWS SDK. The container test and the agent do not, so
-# the SDK is compiled only with this feature.
+# The agent loads the AWS configuration for its Identity actions. The live tests
+# also call the AWS SDK themselves, which is compiled for them only.
 [features]
-live = ["dep:aws-config", "dep:aws-sdk-bedrockagentcore"]
+live = ["dep:aws-sdk-bedrockagentcore", "dep:aws-sdk-bedrockagentcorecontrol", "dep:aws-sdk-cognitoidentityprovider"]
 
 [dependencies]
-aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
+aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-bedrockagentcore = { version = "1", optional = true }
+aws-sdk-bedrockagentcorecontrol = { version = "1", optional = true }
+aws-sdk-cognitoidentityprovider = { version = "1", optional = true }
 axum = { version = "0.8.9", default-features = false }
-# The test agent hosts a runtime only. The `identity` feature would add the AWS SDK
-# and its TLS library to the agent image.
-bedrock-agentcore = { path = "..", default-features = false, features = ["runtime"] }
+bedrock-agentcore = { path = "..", default-features = false, features = ["runtime", "identity"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
 serde = { version = "1", features = ["derive"] }
@@ -33,11 +33,20 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["time"] }
 uuid = { version = "1", features = ["v4"] }
 
+[[bin]]
+name = "identity-fixture"
+path = "src/bin/identity_fixture.rs"
+required-features = ["live"]
+
+[[test]]
+name = "identity"
+required-features = ["live"]
+
 [[test]]
 name = "live"
 required-features = ["live"]
 
-# The optional AWS SDK dependencies are used by tests/live.rs only, which Cargo
+# The optional AWS SDK dependency is used by tests/live.rs only, which Cargo
 # does not count as a use by the package.
 [lints.cargo]
 unused_dependencies = "allow"

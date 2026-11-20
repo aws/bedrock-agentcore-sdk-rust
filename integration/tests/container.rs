@@ -29,10 +29,19 @@ impl Drop for Container {
     }
 }
 
+/// The AWS settings of every container. The agent loads its AWS configuration before
+/// it listens. With a region, and with the instance metadata service turned off, that
+/// needs no network: the agent would otherwise wait for a metadata endpoint that a
+/// container does not have.
+const AWS_ENVIRONMENT: [&str; 2] = ["AWS_REGION=us-west-2", "AWS_EC2_METADATA_DISABLED=true"];
+
 /// Starts the agent image and waits until it answers. Returns the container and its base URL.
 async fn start(client: &reqwest::Client) -> (Container, String) {
-    let container =
-        Container(docker(&["run", "--detach", "--publish", "127.0.0.1::8080", &required_env("AGENT_IMAGE")]));
+    let image = required_env("AGENT_IMAGE");
+    let mut run = vec!["run", "--detach", "--publish", "127.0.0.1::8080"];
+    run.extend(AWS_ENVIRONMENT.iter().flat_map(|variable| ["--env", variable]));
+    run.push(&image);
+    let container = Container(docker(&run));
     let id = container.0.as_str();
     let base = format!("http://{}", docker(&["port", id, "8080/tcp"]));
     // The published port reaches the server only when it listens on all interfaces.
@@ -181,4 +190,49 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
     // Exit code 0 shows that the idle server stopped by itself on SIGTERM.
     let (exit_code, _) = stop(&container);
     assert_eq!(exit_code, "0", "{}", docker(&["logs", id]));
+}
+
+/// The Identity actions without AgentCore: the agent has a region and no AWS
+/// credentials, so it never calls a service. Each action must fail in a known way
+/// within the time limit of the agent, and the token must stay out of its logs.
+#[tokio::test]
+async fn identity_actions_fail_without_a_token_and_without_credentials() {
+    const WAT: &str = "x-amz-bedrock-agentcore-identity-wat";
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let (container, base) = start(&client).await;
+    let invoke = |token: Option<&'static str>, body: Value| {
+        let request = client.post(format!("{base}/invocations")).header(SESSION, "identity-session").json(&body);
+        let request = token.map_or(request.try_clone().unwrap(), |token| request.header(WAT, token));
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap())
+        }
+    };
+    let api_key = json!({ "action": "api_key", "provider": "rustsdk-test-key", "expected": "synthetic" });
+    let m2m = json!({ "action": "oauth2_m2m", "provider": "rustsdk-test-m2m", "scopes": ["test/read"] });
+    let missing_token = "A workload access token is required. Set .workload_access_token(..) to a nonempty \
+                         token or omit the setter to use a token from the request context.";
+
+    for (action, operation) in [(api_key, "GetResourceApiKey"), (m2m, "GetResourceOauth2Token")] {
+        // No token: the action fails before the AWS SDK is used.
+        assert_eq!(invoke(None, action.clone()).await, (500, json!({ "error": missing_token })), "{operation}");
+        // A token and no credentials: the AWS SDK fails before it sends a request.
+        let started = Instant::now();
+        let (status, reply) = invoke(Some("SYNTHETIC-WAT"), action).await;
+        let expected = format!("{operation} failed: dispatch failure");
+        assert_eq!((status, &reply), (500, &json!({ "error": expected })), "{operation}");
+        assert!(started.elapsed() < Duration::from_secs(25), "{operation} took {:?}", started.elapsed());
+    }
+    // The echo action still works next to the Identity client.
+    let (status, reply) = invoke(Some("SYNTHETIC-WAT"), json!({ "prompt": "hello" })).await;
+    assert_eq!((status, &reply["has_workload_access_token"]), (200, &json!(true)));
+
+    let logs = docker(&["logs", &container.0]);
+    assert!(logs.contains("GetResourceApiKey failed") && !logs.contains("SYNTHETIC-WAT"), "{logs}");
+    // The image carries the root certificates that the TLS client of the AWS SDK reads.
+    let roots = docker(&["cp", &format!("{}:/etc/ssl/certs/ca-certificates.crt", container.0), "-"]);
+    assert!(roots.contains("-----BEGIN CERTIFICATE-----"), "no root certificates in the image");
+    let variables = docker(&["inspect", "--format", "{{.Config.Env}}", &container.0]);
+    assert!(variables.contains("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"), "{variables}");
+    assert_eq!(stop(&container).0, "0", "{}", docker(&["logs", &container.0]));
 }

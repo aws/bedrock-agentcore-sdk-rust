@@ -25,8 +25,38 @@ env:
   UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
-  build-and-test:
-    name: Build and Test
+  validation:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build
+            command: just build
+          - name: Test
+            command: just test
+          - name: Check
+            command: just check
+          - name: MSRV
+            command: |
+              msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+              rustup toolchain install "$msrv" --profile minimal
+              cargo "+$msrv" test --all-targets --locked
+              cargo "+$msrv" build --all-targets --no-default-features --locked
+              cargo "+$msrv" build --all-targets --no-default-features --features runtime --locked
+              cargo "+$msrv" build --all-targets --no-default-features --features identity --locked
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install -y just
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.command }}
+
+  coverage-local:
+    name: Local Coverage
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -34,27 +64,15 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
-      - name: Build
-        run: just build
-      - name: Test
-        run: just test
-      - name: Check
-        run: just check
-      - name: Test on the minimum supported Rust version
-        run: |
-          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-          rustup toolchain install "$msrv" --profile minimal
-          cargo "+$msrv" test --all-targets --locked
-          cargo "+$msrv" build --all-targets --no-default-features --locked
-          cargo "+$msrv" build --all-targets --no-default-features --features runtime --locked
-          cargo "+$msrv" build --all-targets --no-default-features --features identity --locked
       - uses: astral-sh/setup-uv@v6
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
       - name: Install coverage tools
-        run: |
-          cargo install cargo-llvm-cov --locked --version 0.9.1
-          cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: cargo-llvm-cov@0.9.1,grcov@0.10.8
+          checksum: true
+          fallback: none
       - name: Collect unit coverage
         run: just coverage-unit
       - name: Collect local integration coverage
@@ -68,7 +86,6 @@ jobs:
 
   container:
     name: Container Test
-    needs: build-and-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -80,7 +97,11 @@ jobs:
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
       - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: grcov@0.10.8
+          checksum: true
+          fallback: none
       # The runner is x86. Emulation is needed to run the arm64 image, not to build it.
       - uses: docker/setup-qemu-action@v3
         with:
@@ -120,7 +141,7 @@ jobs:
 
   live:
     name: Live Integration Test
-    needs: container
+    needs: [validation, coverage-local, container]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: integration-tests
@@ -131,6 +152,7 @@ jobs:
     env:
       AWS_REGION: us-west-2
       FIXTURE_MANIFEST: ${{ github.workspace }}/fixture-manifest.json
+      IDENTITY_MANIFEST: ${{ github.workspace }}/identity-manifest.json
       FIXTURE_REPOSITORY: ${{ github.repository }}
       ECR_REPOSITORY_URI: ${{ secrets.INTEGRATION_ECR_REPOSITORY_URI }}
       RUNTIME_ROLE_ARN: ${{ secrets.INTEGRATION_RUNTIME_ROLE_ARN }}
@@ -160,7 +182,11 @@ jobs:
           rustup toolchain install "$rustc_version" --profile minimal --component llvm-tools-preview
           echo "RUSTUP_TOOLCHAIN=$rustc_version" >> "$GITHUB_ENV"
       - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: grcov@0.10.8
+          checksum: true
+          fallback: none
       - name: Load the tested image
         run: |
           docker load --input image.tar
@@ -178,13 +204,18 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           export FIXTURE_OWNER="pr${PR_NUMBER:-0}_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          echo "FIXTURE_OWNER=$FIXTURE_OWNER" >>"$GITHUB_ENV"
           integration/fixture.sh deploy &
           deploy=$!
           built=0
-          just build-live || built=$?
+          # The Identity resources have their own manifest, so they are created
+          # while the runtime deploys.
+          { just build-live && just identity-fixture; } || built=$?
           wait "$deploy"
           echo "AGENT_RUNTIME_ARN=$(jq -r .runtime_arn "$FIXTURE_MANIFEST")" >>"$GITHUB_ENV"
           exit "$built"
+      - name: Test AgentCore Identity directly
+        run: just test-identity-live
       - name: Test the deployed agent
         env:
           AGENT_COVERAGE_DIR: ${{ github.workspace }}/target/coverage/profiles/integration-live
@@ -215,13 +246,16 @@ jobs:
             echo "- Image ID: \`$(cat image-id 2>/dev/null)\`"
             echo '```json'
             jq 'del(.runtime_arn)' "$FIXTURE_MANIFEST" 2>/dev/null || echo '{"fixture": "not created"}'
+            cat "$IDENTITY_MANIFEST" 2>/dev/null || echo '{"identity": "not created"}'
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: fixture-manifest
-          path: ${{ env.FIXTURE_MANIFEST }}
+          path: |
+            ${{ env.FIXTURE_MANIFEST }}
+            ${{ env.IDENTITY_MANIFEST }}
           if-no-files-found: ignore
       # A dispatched run is not attached to the pull request. This status shows
       # its result on the tested commit.
@@ -238,7 +272,7 @@ jobs:
   coverage-report:
     name: Coverage Report
     if: always() && !cancelled()
-    needs: [build-and-test, container, live]
+    needs: [validation, coverage-local, container, live]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -250,7 +284,11 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - uses: astral-sh/setup-uv@v6
       - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: grcov@0.10.8
+          checksum: true
+          fallback: none
       - uses: actions/download-artifact@v4
         id: coverage-artifacts
         with:

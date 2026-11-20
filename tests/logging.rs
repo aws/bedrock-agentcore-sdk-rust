@@ -153,4 +153,108 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
         dropped.contains("WARN") && dropped.contains("request-000") && dropped.contains("session-123"),
         "{dropped}"
     );
+    #[cfg(feature = "identity")]
+    identity::logs_and_replies_hold_no_credential(&buffer).await;
+}
+
+/// Identity operations in a handler that logs everything it has at hand.
+#[cfg(feature = "identity")]
+mod identity {
+    use aws_sdk_bedrockagentcore::{
+        Client,
+        config::http::HttpResponse,
+        operation::{
+            get_resource_api_key::GetResourceApiKeyOutput, get_resource_oauth2_token::GetResourceOauth2TokenOutput,
+        },
+        primitives::SdkBody,
+    };
+    use aws_smithy_mocks::{RuleMode, mock, mock_client};
+    use bedrock_agentcore::identity::{AuthFlow, IdentityClient};
+
+    use super::*;
+
+    pub(super) async fn logs_and_replies_hold_no_credential(logs: &LogBuffer) {
+        let key = mock!(Client::get_resource_api_key)
+            .match_requests(|request| request.resource_credential_provider_name() == Some("orders"))
+            .then_output(|| GetResourceApiKeyOutput::builder().api_key("SECRET-KEY").build().unwrap());
+        // A reply that cannot be decoded. The SDK error keeps its body.
+        let undecodable = mock!(Client::get_resource_api_key)
+            .match_requests(|request| request.resource_credential_provider_name() == Some("broken"))
+            .then_http_response(|| {
+                HttpResponse::new(200u16.try_into().unwrap(), SdkBody::from(r#"{"apiKey":"SECRET-BODY""#))
+            });
+        let token = mock!(Client::get_resource_oauth2_token)
+            .then_output(|| GetResourceOauth2TokenOutput::builder().access_token("SECRET-ACCESS").build());
+        let identity = IdentityClient::from_client(mock_client!(
+            aws_sdk_bedrockagentcore,
+            RuleMode::MatchAny,
+            [&key, &undecodable, &token]
+        ));
+
+        let handler = move |_payload: Value, ctx: RequestContext| {
+            let identity = identity.clone();
+            async move {
+                let key_request = identity.api_key("orders");
+                let token_request = identity
+                    .oauth2_token("orders", AuthFlow::M2m)
+                    .workload_access_token(ctx.workload_access_token().cloned().ok_or("no token")?)
+                    .callback_url("https://secret.example/explicit")
+                    .custom_state("SECRET-STATE")
+                    .custom_parameters([("secret-name", "SECRET-VALUE")]);
+                let requests = format!("{identity:?} {key_request:?} {token_request:?}");
+                let key = key_request.send().await?;
+                let token = token_request.send().await?;
+                let error = identity.api_key("broken").send().await.unwrap_err();
+                let seen = format!("{requests} {key:?} {token:?} {error:?} {error:#?} {error}");
+                tracing::info!(?identity, ?key, ?token, ?error, %error, requests, "identity");
+                if key.expose() != "SECRET-KEY" || token.expose() != "SECRET-ACCESS" {
+                    return Err("the handler did not get the credentials".into());
+                }
+                Ok::<_, BoxError>(seen)
+            }
+        };
+        let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+        let headers = [
+            (SESSION, "session-123"),
+            (REQUEST_ID, "request-identity"),
+            (WAT, "SECRET-TOKEN"),
+            ("oauth2callbackurl", "https://secret.example/callback"),
+        ];
+        let (status, seen) = server.invoke(&headers, "{}").await;
+        assert_eq!(status, StatusCode::OK, "{seen}");
+
+        // The runtime logs the error that a handler returns.
+        let failing = |_payload: Value| async {
+            let identity = IdentityClient::from_client(mock_client!(
+                aws_sdk_bedrockagentcore,
+                [&mock!(Client::get_resource_api_key).then_http_response(|| {
+                    HttpResponse::new(200u16.try_into().unwrap(), SdkBody::from(r#"{"apiKey":"SECRET-BODY""#))
+                })]
+            ));
+            Ok::<_, bedrock_agentcore::Error>(identity.api_key("broken").send().await?.expose().to_owned())
+        };
+        server.stop().await;
+        let server = Server::start(BedrockAgentCoreApp::builder().invocation(failing)).await;
+        let (status, reply) = server.invoke(&headers, "{}").await;
+        assert_eq!(
+            (status, &reply),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &serde_json::json!({ "error": "GetResourceApiKey failed: service error" })
+            )
+        );
+        server.stop().await;
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let identity_logs: Vec<&str> = logs.lines().filter(|line| line.contains("request-identity")).collect();
+        assert!(identity_logs.iter().any(|line| line.contains("Sensitive Data Redacted")), "{logs}");
+        assert!(
+            identity_logs.iter().any(|line| line.contains("ERROR") && line.contains("GetResourceApiKey failed")),
+            "{logs}"
+        );
+        for text in [seen.as_str().unwrap(), &identity_logs.join("\n")] {
+            assert!(text.contains("GetResourceApiKey failed") && text.contains("ApiKeyBuilder"), "{text}");
+            assert!(!text.to_lowercase().contains("secret"), "a synthetic credential appeared in Identity output");
+        }
+    }
 }

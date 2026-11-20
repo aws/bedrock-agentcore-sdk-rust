@@ -33,7 +33,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use crate::{Error, ErrorKind, tasks::AsyncTasks};
 
 /// The header that carries the workload access token, in lowercase.
-#[cfg(feature = "runtime")]
+#[cfg(any(feature = "runtime", feature = "identity"))]
 pub(crate) const WORKLOAD_ACCESS_TOKEN_HEADER: &str = "x-amz-bedrock-agentcore-identity-wat";
 
 tokio::task_local! {
