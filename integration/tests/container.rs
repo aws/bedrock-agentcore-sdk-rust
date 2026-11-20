@@ -114,8 +114,11 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
         .header("x-amz-bedrock-agentcore-identity-wat", "SECRET-TOKEN")
         .json(&payload)
         .send()
-        .await;
-    let body = response.unwrap().text().await.unwrap();
+        .await
+        .unwrap();
+    // The agent's layer wraps the routes of the SDK.
+    assert_eq!(response.headers()["x-agent-layer"], "applied");
+    let body = response.text().await.unwrap();
     // The agent returns the test marker and no other header value.
     assert!(!body.contains("SECRET"), "{body}");
     let reply: Value = serde_json::from_str(&body).unwrap();
@@ -154,7 +157,11 @@ async fn container_serves_the_runtime_contract_and_stops_on_sigterm() {
 
     // A background job keeps the agent busy after its invocation returned. The ping
     // time changes with the status and not between two pings of the same status.
-    let ping = || async { client.get(format!("{base}/ping")).send().await.unwrap().json::<Value>().await.unwrap() };
+    let ping = || async {
+        let ping = client.get(format!("{base}/ping")).send().await.unwrap();
+        assert_eq!(ping.headers()["x-agent-layer"], "applied");
+        ping.json::<Value>().await.unwrap()
+    };
     let job = client.post(format!("{base}/invocations")).header(SESSION, "s").body(r#"{"action":"job","seconds":2}"#);
     assert!(job.send().await.unwrap().json::<Value>().await.unwrap()["mark"].is_string());
     let busy = ping().await;

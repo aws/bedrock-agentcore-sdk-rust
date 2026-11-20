@@ -6,9 +6,17 @@
 //! curl -s localhost:8080/version
 //! curl -s localhost:8080/session \
 //!   -H 'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: local-session'
+//! curl -si localhost:8080/ping | grep -i x-agent-version
 //! ```
 
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::HeaderValue,
+    middleware::{self, Next},
+    response::Response,
+    routing::get,
+};
 use bedrock_agentcore::{RequestContext, runtime::BedrockAgentCoreApp};
 use serde_json::{Value, json};
 
@@ -31,6 +39,13 @@ async fn invoke(payload: Value) -> Result<Value, std::convert::Infallible> {
     Ok(json!({ "echo": payload }))
 }
 
+/// A layer wraps every reply of the app, `/invocations` and `/ping` included.
+async fn version_header(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert("x-agent-version", HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
+    response
+}
+
 #[tokio::main]
 async fn main() -> Result<(), bedrock_agentcore::Error> {
     tracing_subscriber::fmt().with_ansi(false).init();
@@ -39,5 +54,11 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
         .route("/version", get(version))
         .route("/session", get(session))
         .with_state(Settings { version: env!("CARGO_PKG_VERSION") });
-    BedrockAgentCoreApp::builder().invocation(invoke).routes(routes).build()?.run().await
+    BedrockAgentCoreApp::builder()
+        .invocation(invoke)
+        .routes(routes)
+        .layer(middleware::from_fn(version_header))
+        .build()?
+        .run()
+        .await
 }

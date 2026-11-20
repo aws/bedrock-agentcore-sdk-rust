@@ -39,15 +39,18 @@ mod serve;
 #[cfg(test)]
 mod tests;
 
-use std::{fmt, net::SocketAddr, time::Duration};
+use std::{any::Any, convert::Infallible, fmt, net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Request, State},
     middleware,
-    routing::{get, post},
+    response::IntoResponse,
+    routing::{Route, get, post},
 };
 use serde_json::{Value, json};
+use tower_layer::Layer;
+use tower_service::Service;
 
 pub use self::{
     handler::InvocationHandler,
@@ -76,6 +79,7 @@ pub struct Builder {
     stream_heartbeat: Duration,
     shutdown_grace: Duration,
     routes: Vec<Router>,
+    layers: Vec<Box<dyn Fn(Router) -> Router + Send + Sync>>,
 }
 
 impl Builder {
@@ -159,14 +163,100 @@ impl Builder {
         self
     }
 
+    /// Wraps the whole app in a tower layer, as `axum::Router::layer` does for a
+    /// router. Use it for middleware such as request tracing, an authorization check
+    /// or metrics.
+    ///
+    /// ```no_run
+    /// use axum::{extract::Request, middleware::{self, Next}, response::Response};
+    /// use bedrock_agentcore::runtime::BedrockAgentCoreApp;
+    ///
+    /// async fn timed(request: Request, next: Next) -> Response {
+    ///     let started = std::time::Instant::now();
+    ///     let response = next.run(request).await;
+    ///     tracing::info!(elapsed = ?started.elapsed(), status = %response.status(), "request");
+    ///     response
+    /// }
+    ///
+    /// # async fn run() -> Result<(), bedrock_agentcore::Error> {
+    /// BedrockAgentCoreApp::builder()
+    ///     .invocation(|payload: serde_json::Value| async move { Ok::<_, std::convert::Infallible>(payload) })
+    ///     .layer(middleware::from_fn(timed))
+    ///     .build()?
+    ///     .run()
+    ///     .await
+    /// # }
+    /// ```
+    ///
+    /// # What the layer wraps
+    ///
+    /// The layer wraps every reply of the app: `POST /invocations`, `GET /ping`, the
+    /// routes given to [`routes`](Self::routes) and their fallback, the JSON `404`
+    /// for an unknown path and the `405` for a wrong method. It applies when the app
+    /// serves itself and to the router that [`BedrockAgentCoreApp::router`] returns.
+    /// [`BedrockAgentCoreApp::run`] keeps its bind rule and its shutdown: a request
+    /// that is still inside the layer at the end of the grace period is cancelled
+    /// like any other request.
+    ///
+    /// AgentCore Runtime calls `GET /ping` without the headers of your caller. A
+    /// layer that rejects such requests, for example an authorization check, makes
+    /// the agent unhealthy. Let `/ping` pass.
+    ///
+    /// # When the layer runs
+    ///
+    /// The layer runs after the route is selected and before the app reads the
+    /// request. A header that the layer changes is the header that the app reads:
+    /// a layer that sets the session header sets the session ID of the invocation.
+    /// A layer that changes the URI does not send the request to another route.
+    ///
+    /// No request context exists inside the layer:
+    /// [`context::current`](crate::context::current) returns `None` there. The app
+    /// creates the context after the layer has passed the request on. The layer can
+    /// read the request headers.
+    ///
+    /// # Order
+    ///
+    /// With more than one layer, the layer added last runs first on the request and
+    /// last on the response. The order of `layer` and [`routes`](Self::routes) calls
+    /// does not matter: every layer wraps every route.
+    ///
+    /// # Requirements for the layer
+    ///
+    /// The bounds are those of `axum::Router::layer`, so a layer that works on an
+    /// axum router works here.
+    ///
+    /// The app can call `Layer::layer` more than once for one call of this method,
+    /// as axum does for each route. Keep state that all copies must share behind an
+    /// `Arc` inside the layer, and give the construction of the service no effect
+    /// that must happen only once.
+    ///
+    /// The error type of the layer's service must be `Infallible`. For a layer whose
+    /// service can fail, such as a timeout, put
+    /// `axum::error_handling::HandleErrorLayer` around it to turn the error into a
+    /// response.
+    pub fn layer<L>(mut self, layer: L) -> Self
+    where
+        L: Layer<Route> + Clone + Send + Sync + 'static,
+        L::Service: Service<Request> + Clone + Send + Sync + 'static,
+        <L::Service as Service<Request>>::Response: IntoResponse + 'static,
+        <L::Service as Service<Request>>::Error: Into<Infallible> + 'static,
+        <L::Service as Service<Request>>::Future: Send + 'static,
+    {
+        self.layers.push(Box::new(move |router| router.layer(layer.clone())));
+        self
+    }
+
     /// Builds the app.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidConfig`] when no invocation handler is set, the
-    /// stream heartbeat interval is zero, or the routers given to
-    /// [`routes`](Self::routes) cannot be combined: a route has the path and method of
-    /// another route, or two of the routers have a fallback.
+    /// Returns [`ErrorKind::InvalidConfig`] in these cases:
+    ///
+    /// - No invocation handler is set.
+    /// - The stream heartbeat interval is zero.
+    /// - The routers given to [`routes`](Self::routes) cannot be combined: a route has
+    ///   the path and method of another route, or two of the routers have a fallback.
+    /// - A layer given to [`layer`](Self::layer) panics while it is applied.
     pub fn build(self) -> Result<BedrockAgentCoreApp, Error> {
         let handler = self.handler.ok_or_else(|| {
             Error::new(ErrorKind::InvalidConfig, "an invocation handler is required: call Builder::invocation")
@@ -184,7 +274,7 @@ impl Builder {
             tasks,
             stream_heartbeat: self.stream_heartbeat,
         };
-        let (body_limit, routes) = (self.body_limit, self.routes);
+        let (body_limit, routes, layers) = (self.body_limit, self.routes, self.layers);
         let has_routes = !routes.is_empty();
         // axum panics when two routes have the same path and method, and when two
         // merged routers both have a fallback.
@@ -201,18 +291,24 @@ impl Builder {
                 None => sdk,
             }
         }))
-        .map_err(|panic| {
-            let reason = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("routes overlap");
-            Error::new(ErrorKind::InvalidConfig, format!("the routes cannot be combined: {reason}"))
-        })?;
+        .map_err(|panic| rejected("the routes cannot be combined", panic))?;
+        // A fallback that is set after a layer is not wrapped by that layer. The JSON
+        // 404 is therefore set before the layers are applied, and the served router
+        // and the exported router are built apart when only one of them has it.
+        let (served, router) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let layered = |router: Router| layers.iter().fold(router, |router, layer| layer(router));
+            if has_routes {
+                let router = layered(router);
+                (router.clone(), router)
+            } else {
+                (layered(router.clone().fallback(invocations::not_found)), layered(router))
+            }
+        }))
+        .map_err(|panic| rejected("a layer could not be applied", panic))?;
         Ok(BedrockAgentCoreApp {
             state,
+            served,
             router,
-            has_routes,
             bind: self.bind,
             body_limit,
             shutdown_grace: self.shutdown_grace,
@@ -226,8 +322,19 @@ impl fmt::Debug for Builder {
             .field("handler_set", &self.handler.is_some())
             .field("bind", &self.bind)
             .field("body_limit", &self.body_limit)
+            .field("layers", &self.layers.len())
             .finish()
     }
+}
+
+/// The configuration error for a panic of axum or of a layer during `build`.
+fn rejected(stage: &str, panic: Box<dyn Any + Send>) -> Error {
+    let reason = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("the panic has no text");
+    Error::new(ErrorKind::InvalidConfig, format!("{stage}: {reason}"))
 }
 
 /// An HTTP server that implements the AgentCore Runtime contract.
@@ -235,8 +342,8 @@ impl fmt::Debug for Builder {
 /// See the [module documentation](self) for the request handling rules.
 pub struct BedrockAgentCoreApp {
     state: AppState,
+    served: Router,
     router: Router,
-    has_routes: bool,
     bind: Option<SocketAddr>,
     body_limit: usize,
     shutdown_grace: Duration,
@@ -253,6 +360,7 @@ impl BedrockAgentCoreApp {
             stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
             shutdown_grace: Duration::from_secs(30),
             routes: Vec::new(),
+            layers: Vec::new(),
         }
     }
 
@@ -343,7 +451,7 @@ impl BedrockAgentCoreApp {
     /// The router that the app serves by itself. An app without routes of the
     /// customer answers unknown paths with the JSON 404.
     fn standalone_router(&self) -> Router {
-        if self.has_routes { self.router.clone() } else { self.router.clone().fallback(invocations::not_found) }
+        self.served.clone()
     }
 
     /// The routes of the app as an axum router: `POST /invocations`, `GET /ping` and
@@ -351,6 +459,11 @@ impl BedrockAgentCoreApp {
     /// that you run yourself, for example with `Router::merge`, or to wrap it in
     /// middleware with `Router::layer`. A layer that you add wraps the app's routes,
     /// so it sees each request before the app does.
+    ///
+    /// The layers given to [`Builder::layer`] are part of this router. They wrap what
+    /// the router holds: its routes and a fallback given through [`Builder::routes`].
+    /// They do not wrap a route or a fallback that you add to the router afterwards,
+    /// or the fallback of a router that you merge it into.
     ///
     /// # Fallback
     ///
