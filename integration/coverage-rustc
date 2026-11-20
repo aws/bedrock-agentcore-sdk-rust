@@ -1,0 +1,13 @@
+#!/bin/sh
+# The compiler wrapper of the coverage build of the test agent image. Cargo runs it
+# in place of rustc for every crate. It instruments the two packages of this
+# repository only: the dependencies have no line that the coverage report counts,
+# and instrumenting them makes every profile several times larger.
+rustc=$1
+shift
+case "${CARGO_PKG_NAME:-}" in
+  bedrock-agentcore | agentcore-integration-tests)
+    exec "$rustc" "$@" -C instrument-coverage -C debuginfo=2 --cfg coverage ;;
+  *)
+    exec "$rustc" "$@" ;;
+esac

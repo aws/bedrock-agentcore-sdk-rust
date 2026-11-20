@@ -539,6 +539,9 @@ dependencies = [
 name = "bedrock-agentcore"
 version = "0.0.1"
 dependencies = [
+ "aws-sdk-bedrockagentcore",
+ "aws-smithy-runtime-api",
+ "aws-types",
  "axum",
  "futures-core",
  "http 1.5.0",
