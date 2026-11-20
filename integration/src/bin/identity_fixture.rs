@@ -12,6 +12,7 @@ use agentcore_integration_tests::{identity_fixture, required_env};
 async fn main() {
     let aws = aws_config::load_from_env().await;
     let manifest = PathBuf::from(required_env("IDENTITY_MANIFEST"));
-    let names = identity_fixture::create(&aws, &required_env("FIXTURE_OWNER"), &manifest).await;
-    println!("created {}, {} and {}", names.api_key_provider, names.oauth2_provider, names.workload_identity);
+    identity_fixture::create(&aws, &required_env("FIXTURE_OWNER"), &manifest).await;
+    // The names of the resources are in the manifest and are not printed here.
+    println!("created the Identity resources of this run. Their names are in {}", manifest.display());
 }
