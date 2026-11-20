@@ -25,8 +25,38 @@ env:
   UV_PYTHON_PREFERENCE: only-managed
 
 jobs:
-  build-and-test:
-    name: Build and Test
+  validation:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build
+            command: just build
+          - name: Test
+            command: just test
+          - name: Check
+            command: just check
+          - name: MSRV
+            command: |
+              msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+              rustup toolchain install "$msrv" --profile minimal
+              cargo "+$msrv" test --all-targets --locked
+              cargo "+$msrv" build --all-targets --no-default-features --locked
+              cargo "+$msrv" build --all-targets --no-default-features --features runtime --locked
+              cargo "+$msrv" build --all-targets --no-default-features --features identity --locked
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install -y just
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.command }}
+
+  coverage-local:
+    name: Local Coverage
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -34,27 +64,15 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
-      - name: Build
-        run: just build
-      - name: Test
-        run: just test
-      - name: Check
-        run: just check
-      - name: Test on the minimum supported Rust version
-        run: |
-          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-          rustup toolchain install "$msrv" --profile minimal
-          cargo "+$msrv" test --all-targets --locked
-          cargo "+$msrv" build --all-targets --no-default-features --locked
-          cargo "+$msrv" build --all-targets --no-default-features --features runtime --locked
-          cargo "+$msrv" build --all-targets --no-default-features --features identity --locked
       - uses: astral-sh/setup-uv@v6
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
       - name: Install coverage tools
-        run: |
-          cargo install cargo-llvm-cov --locked --version 0.9.1
-          cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: cargo-llvm-cov@0.9.1,grcov@0.10.8
+          checksum: true
+          fallback: none
       - name: Collect unit coverage
         run: just coverage-unit
       - name: Collect local integration coverage
@@ -68,7 +86,6 @@ jobs:
 
   container:
     name: Container Test
-    needs: build-and-test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -80,7 +97,11 @@ jobs:
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
       - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: grcov@0.10.8
+          checksum: true
+          fallback: none
       # The runner is x86. Emulation is needed to run the arm64 image, not to build it.
       - uses: docker/setup-qemu-action@v3
         with:
@@ -120,7 +141,7 @@ jobs:
 
   live:
     name: Live Integration Test
-    needs: container
+    needs: [validation, coverage-local, container]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: integration-tests
@@ -160,7 +181,11 @@ jobs:
           rustup toolchain install "$rustc_version" --profile minimal --component llvm-tools-preview
           echo "RUSTUP_TOOLCHAIN=$rustc_version" >> "$GITHUB_ENV"
       - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: grcov@0.10.8
+          checksum: true
+          fallback: none
       - name: Load the tested image
         run: |
           docker load --input image.tar
@@ -238,7 +263,7 @@ jobs:
   coverage-report:
     name: Coverage Report
     if: always() && !cancelled()
-    needs: [build-and-test, container, live]
+    needs: [validation, coverage-local, container, live]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -250,7 +275,11 @@ jobs:
           ref: ${{ env.TESTED_SHA }}
       - uses: astral-sh/setup-uv@v6
       - name: Install grcov
-        run: cargo install grcov --locked --version 0.10.8
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f
+        with:
+          tool: grcov@0.10.8
+          checksum: true
+          fallback: none
       - uses: actions/download-artifact@v4
         id: coverage-artifacts
         with:

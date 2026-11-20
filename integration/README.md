@@ -7,11 +7,15 @@ The tests in `tests/` of the crate serve an app on a real socket. The tests here
 | `just test-container` | The image under Docker, over HTTP | Docker |
 | `just test-live` | The image deployed to AgentCore Runtime, through `InvokeAgentRuntime` | AWS credentials, a deployed fixture |
 
-The `Live Integration Test` job of the CI workflow builds the image from the tested commit, deploys it, invokes it and removes it. The test agent (`src/bin/agent.rs`) echoes its request, and its reply carries the commit it was built from, and the test compares it with the tested commit.
+The `Container Test` job builds and tests the image from the tested commit. `Live Integration Test` loads that same image, deploys it, invokes it and removes its fixture. The test agent (`src/bin/agent.rs`) echoes its request, and its reply carries the commit it was built from, and the test compares it with the tested commit.
 
 ## Which pull requests run them
 
-Every pull request runs all three jobs: `Build and Test`, then `Container Test`, then `Live Integration Test`. So does every push to `main` and every reviewed dispatch.
+Every pull request, push to `main` and reviewed dispatch starts a validation matrix with independent `Build`, `Test`, `Check` and `MSRV` jobs. `MSRV` checks the minimum Rust version declared in `Cargo.toml`. One matrix failure does not cancel the other entries.
+
+`Local Coverage` and `Container Test` run alongside the matrix. `Live Integration Test` starts only after every matrix entry and both of those jobs succeed. `Coverage Report` then collects the available coverage artifacts, including partial results when a job fails.
+
+Coverage jobs install checksum-verified release binaries of `cargo-llvm-cov` 0.9.1 and `grcov` 0.10.8. The installer is pinned to a commit and configured to fail if a binary is unavailable, without compiling from source.
 
 ## Run locally
 
