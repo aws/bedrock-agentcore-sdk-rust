@@ -1159,6 +1159,36 @@ async fn stream_passes_through_a_layer_one_event_at_a_time() {
 }
 
 #[derive(Clone)]
+struct CountsApplications(Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S> tower::Layer<S> for CountsApplications {
+    type Service = S;
+
+    fn layer(&self, inner: S) -> S {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        inner
+    }
+}
+
+/// axum constructs the layer of a route without state at each request, unless the
+/// router is given its state first. A panic of `Layer::layer` would then leave `build`.
+#[tokio::test]
+async fn layers_are_constructed_in_build_and_not_when_a_request_arrives() {
+    let applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stateless = Router::new().route("/stateless", get(|| async { "mine" }));
+    let builder = BedrockAgentCoreApp::builder().invocation(echo).routes(stateless);
+    let app = builder.layer(CountsApplications(applied.clone())).build().unwrap();
+    let in_build = applied.load(Ordering::SeqCst);
+    assert!(in_build > 0);
+
+    for router in [app.standalone_router(), app.router()] {
+        let (status, _, body) = App(router, app.tasks().clone()).fetch("GET", "/stateless", &[], Body::empty()).await;
+        assert_eq!((status, &*body), (200, &b"mine"[..]));
+    }
+    assert_eq!(applied.load(Ordering::SeqCst), in_build);
+}
+
+#[derive(Clone)]
 struct PanicsWhenApplied;
 
 impl<S> tower::Layer<S> for PanicsWhenApplied {

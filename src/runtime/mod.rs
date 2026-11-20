@@ -209,10 +209,11 @@ impl Builder {
     /// a layer that sets the session header sets the session ID of the invocation.
     /// A layer that changes the URI does not send the request to another route.
     ///
-    /// No request context exists inside the layer:
-    /// [`context::current`](crate::context::current) returns `None` there. The app
-    /// creates the context after the layer has passed the request on. The layer can
-    /// read the request headers.
+    /// The app creates the context of the request after the layer has passed the
+    /// request on, so the layer cannot read it. If the caller of the router has
+    /// already established a context,
+    /// [`context::current`](crate::context::current) can return that outer context
+    /// inside the layer. The layer can read the request headers.
     ///
     /// # Order
     ///
@@ -296,7 +297,9 @@ impl Builder {
         // 404 is therefore set before the layers are applied, and the served router
         // and the exported router are built apart when only one of them has it.
         let (served, router) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let layered = |router: Router| layers.iter().fold(router, |router, layer| layer(router));
+            // Without its state, axum constructs the layer of a route at each request.
+            let layered =
+                |router: Router| layers.iter().fold(router, |router, layer| layer(router)).with_state::<()>(());
             if has_routes {
                 let router = layered(router);
                 (router.clone(), router)
