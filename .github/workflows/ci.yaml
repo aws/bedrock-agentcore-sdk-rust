@@ -225,6 +225,13 @@ jobs:
             target/coverage/integration-live.info
             target/coverage/profiles/integration-live
           if-no-files-found: error
+      # The fixture runtime has the build warmup hook. Its records are in the log
+      # group that the cleanup deletes.
+      - name: Collect the warmup hook records
+        if: ${{ !cancelled() && env.AGENT_RUNTIME_ARN != '' }}
+        env:
+          HOOK_EVIDENCE: ${{ github.workspace }}/hook-evidence.json
+        run: integration/fixture.sh evidence
       - name: Print agent logs
         if: failure()
         run: integration/fixture.sh logs
@@ -250,6 +257,7 @@ jobs:
           path: |
             ${{ env.FIXTURE_MANIFEST }}
             ${{ env.IDENTITY_MANIFEST }}
+            ${{ github.workspace }}/hook-evidence.json
           if-no-files-found: ignore
       # A dispatched run is not attached to the pull request. This status shows
       # its result on the tested commit.

@@ -18,6 +18,12 @@ The container test runs both actions without AgentCore. The agent gets a region 
 
 The image is static, and the TLS library of the AWS SDK has C sources. The `Dockerfile` compiles them with clang against the musl headers of the target, for `linux/amd64` and `linux/arm64` from either build host.
 
+## Build warmup hook
+
+The test agent serves the build warmup hook on `/warmup`. Its memory handler sets a flag that the echo reply reports as `warmed`, and its disk handler reads the agent binary. The container test calls the hook over HTTP as the service does and sees the flag change.
+
+The fixture runtime uses platform version V2 with `hooksConfiguration` for that path, so AgentCore Runtime calls the hook before the runtime is `READY`. The live test then finds `warmed` set in a new session. After the tests, `fixture.sh evidence` reads the hook records from the `build-logs-` streams of the runtime's log group. It fails the job unless both `warmup hook (memory) succeeded` and `warmup hook (disk) succeeded` are there, and the job uploads the records with the tested commit and the image digest in the `fixture-manifest` artifact. `--hooks-configuration` needs AWS CLI 2.40.0 or later.
+
 ## Which pull requests run them
 
 Every pull request, push to `main` and reviewed dispatch starts a validation matrix with independent `Build`, `Test`, `Check` and `MSRV` jobs. `MSRV` checks the minimum Rust version declared in `Cargo.toml`. One matrix failure does not cancel the other entries.
