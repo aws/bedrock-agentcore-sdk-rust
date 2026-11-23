@@ -35,7 +35,7 @@ Use Rust idioms for the API shape, such as builders, typed errors and extractors
 - **Features.** The crate must build with the default features, with neither feature, and with each feature alone. `runtime` must not depend on any `aws-` crate. `identity` must not depend on `axum`. With neither feature the crate has no networking dependency. `just check` enforces these rules.
 - **Minimum Rust version.** `rust-version` in `Cargo.toml` is the minimum. Do not use a newer language or library feature. `just msrv` checks it.
 - **Errors.** Public functions return `bedrock_agentcore::Error`. Keep the AWS error code, the request ID and the typed SDK source on errors from a service. Add an `ErrorKind` variant only when a caller can handle it differently.
-- **Secrets.** Never log or return a credential, a token, an authorization URL or a session URI. The test agent replies with a boolean, not with the value.
+- **Secrets.** Never log or return a credential, a token, an authorization URL or a session URI. The test agent replies with a boolean, not with the value. `just secrets` scans every commit with [Rusty Hog](https://github.com/newrelic/rusty-hog). When it reports text that is not a secret, add the text to `.github/rusty-hog-allowlist.json`.
 - **Tests.** Test each capability at the lowest level that can show the behavior, and add one test at each higher level that the capability touches. The levels are unit, socket (`tests/`), container (`integration/tests/container.rs`) and live (`integration/tests/live.rs`, `integration/tests/identity.rs`). Cover the success path and the failure path. Do not repeat a test that a lower level already has.
 - **Live fixtures.** Every cloud resource that a test creates has the name prefix `rustsdk_ci_` and is written to a manifest file before it is created. `integration/fixture.sh cleanup` deletes what the manifest lists. A new resource type also needs permissions in `integration/bootstrap.yaml`, and an administrator must deploy the stack before the test can pass.
 - **Comments.** Write documentation comments for public items. Add another comment only when the code cannot show the reason.
@@ -46,7 +46,7 @@ Use Rust idioms for the API shape, such as builders, typed errors and extractors
 Commit first. The test agent reports the commit that it was built from, and the container and live tests compare it with `HEAD`.
 
 ```sh
-just ci-local      # Build, Test, Check, MSRV, Local Coverage and Container Test
+just ci-local      # Secrets Scan, Build, Test, Check, MSRV, Local Coverage and Container Test
 just live-local    # Live Integration Test
 ```
 

@@ -5,6 +5,7 @@ identity := "--no-default-features --features identity"
 image := "agentcore-rust-sdk-test-agent:local"
 revision := `git rev-parse HEAD`
 rust_version := `rustc --version | cut -d' ' -f2`
+rusty_hog := "1.0.11"
 
 build:
     cargo build --all-targets --locked
@@ -38,6 +39,35 @@ check:
     just no-dependency 'aws-|axum|hyper' --no-default-features
     cargo fmt --check --manifest-path integration/Cargo.toml
     cargo clippy --all-targets --all-features --locked --manifest-path integration/Cargo.toml -- -D warnings
+
+# Scan every commit that HEAD contains for secrets with Rusty Hog. A finding
+# that is not a secret goes in .github/rusty-hog-allowlist.json.
+secrets:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" = Darwin ]; then
+        build=darwin sha=6a580bde38e15a61ce904888c842f8bdc79a39c1b5a39dbd4a357ea291101bc2
+    else
+        build=musl sha=93813b9265d5351555aa907fd0d1d5b1758bc3d7dc9cffb7989bc9668e5ad5cb
+    fi
+    dir=target/rusty-hog/{{rusty_hog}}
+    hog=$dir/${build}_releases/choctaw_hog
+    if [ ! -x "$hog" ]; then
+        mkdir -p "$dir"
+        curl -fsSL --output "$dir/hog.zip" \
+            "https://github.com/newrelic/rusty-hog/releases/download/v{{rusty_hog}}/rustyhogs-$build-choctaw_hog-{{rusty_hog}}.zip"
+        echo "$sha  $dir/hog.zip" | shasum -a 256 --check --quiet
+        unzip -q -o "$dir/hog.zip" -d "$dir"
+    fi
+    # Rusty Hog scans every ref of a repository. This copy has one ref, HEAD.
+    scan=$(mktemp -d)
+    trap 'rm -rf "$scan"' EXIT
+    git init --quiet --bare "$scan/repo"
+    git -C "$scan/repo" fetch --quiet "$PWD" HEAD:refs/heads/scan
+    "$hog" --allowlist .github/rusty-hog-allowlist.json --outputfile "$scan/findings.json" "$scan/repo"
+    # Rusty Hog exits with 0 when it finds a secret. The matched text is not printed.
+    jq -r '.[] | "\(.commitHash) \(.path):\(.new_line_num) \(.reason)"' "$scan/findings.json"
+    jq -e 'length == 0' "$scan/findings.json" >/dev/null
 
 # Fail when a dependency of the library, built with the given features, matches
 # `pattern`, and when the dependency tree cannot be read.
@@ -103,7 +133,7 @@ msrv:
     rustup run "$msrv" cargo build --all-targets {{identity}} --locked
 
 # Every CI job that needs no cloud access. Needs Docker with arm64 emulation.
-ci-local: build test check msrv coverage-unit coverage-local image test-container
+ci-local: secrets build test check msrv coverage-unit coverage-local image test-container
 
 # The Live Integration Test job: deploy the image of this commit to AgentCore
 # Runtime, test it and remove the fixture. Needs AWS credentials for the account
