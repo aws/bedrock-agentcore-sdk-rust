@@ -49,6 +49,20 @@ jobs:
       - name: ${{ matrix.name }}
         run: ${{ matrix.command }}
 
+  secrets:
+    name: Secrets Scan
+    runs-on: ubuntu-latest
+    steps:
+      # The scan reads every commit, so the checkout must not be shallow.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TESTED_SHA }}
+          fetch-depth: 0
+      - name: Install just
+        run: sudo apt-get update && sudo apt-get install -y just
+      - name: Scan the history for secrets
+        run: just secrets
+
   coverage-local:
     name: Local Coverage
     runs-on: ubuntu-latest

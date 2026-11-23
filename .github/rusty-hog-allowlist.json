@@ -1,0 +1,8 @@
+{
+  "Email address": {
+    "patterns": ["opensource-codeofconduct@amazon\\.com"]
+  },
+  "Generic API Key": {
+    "patterns": ["api_key, \"GetResourceApiKey\""]
+  }
+}

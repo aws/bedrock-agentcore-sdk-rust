@@ -33,7 +33,7 @@ just ci-local      # every job that needs no cloud access
 just live-local    # Live Integration Test, with credentials for the fixture account
 ```
 
-`ci-local` runs the validation matrix, both local coverage collections and the container test. It needs Docker with arm64 emulation (QEMU), `uv`, `cargo-llvm-cov` and `grcov`.
+`ci-local` runs the secrets scan, the validation matrix, both local coverage collections and the container test. It needs Docker with arm64 emulation (QEMU), `uv`, `cargo-llvm-cov` and `grcov`.
 
 `live-local` builds the `linux/arm64` image of the current commit, reads the repository and the runtime role from the outputs of the bootstrap stack, deploys a fixture owned by `local_<time>_<pid>`, runs both live tests and removes the fixture, also after a failure. It needs `aws`, `jq` and credentials that can do what the GitHub role can. Commit your change first: the agent reports the commit it was built from, and the test compares it with `HEAD`.
 
