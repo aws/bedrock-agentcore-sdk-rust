@@ -4,6 +4,8 @@
 #
 #   fixture.sh deploy   push $AGENT_IMAGE and create a runtime for it
 #   fixture.sh logs     print the agent logs of the fixture in the manifest
+#   fixture.sh evidence write the warmup hook records of the build logs to
+#                       $HOOK_EVIDENCE and fail when a hook call did not succeed
 #   fixture.sh cleanup  delete everything recorded in the manifests, without waiting
 #                       for the runtime to be gone
 #
@@ -19,6 +21,9 @@ PREFIX=rustsdk_ci_
 IDLE_TIMEOUT_SECONDS=60
 # The one custom request header that the runtime forwards to the test agent.
 CUSTOM_HEADER=X-Amzn-Bedrock-AgentCore-Runtime-Custom-Test
+# The build warmup hook that the test agent serves. Hooks need platform version V2,
+# and --hooks-configuration needs AWS CLI 2.40.0 or later.
+HOOKS_CONFIGURATION='{"build":{"warmup":{"action":{"httpPost":{"path":"/warmup"}}}}}'
 MANIFEST=${FIXTURE_MANIFEST:-fixture-manifest.json}
 IDENTITY_MANIFEST=${IDENTITY_MANIFEST:-identity-manifest.json}
 READY_DEADLINE_SECONDS=${READY_DEADLINE_SECONDS:-600}
@@ -75,6 +80,8 @@ deploy() {
     --agent-runtime-artifact "containerConfiguration={containerUri=$ECR_REPOSITORY_URI@$digest}" \
     --role-arn "$RUNTIME_ROLE_ARN" \
     --network-configuration networkMode=PUBLIC \
+    --platform-version V2 \
+    --hooks-configuration "$HOOKS_CONFIGURATION" \
     --lifecycle-configuration "idleRuntimeSessionTimeout=$IDLE_TIMEOUT_SECONDS,maxLifetime=3600" \
     --request-header-configuration "requestHeaderAllowlist=[$CUSTOM_HEADER]" \
     --tags "repository=$FIXTURE_REPOSITORY,owner=$FIXTURE_OWNER,revision=$AGENT_REVISION,expires-at=$(( $(date +%s) + FIXTURE_TTL_SECONDS ))")
@@ -106,6 +113,27 @@ logs() {
   [ -n "$id" ] || { echo "no runtime recorded"; return 0; }
   aws logs filter-log-events --log-group-name "/aws/bedrock-agentcore/runtimes/$id-DEFAULT" \
     --query 'events[].message' --output text 2>&1 | tail -n 200
+}
+
+# AgentCore Runtime writes one record for each hook call to the build log streams of
+# the runtime. The records reach CloudWatch Logs some time after the runtime is
+# READY, so the search is repeated. Cleanup deletes the log group: run this first.
+evidence() {
+  local id out=${HOOK_EVIDENCE:-hook-evidence.json} records deadline=$((SECONDS + 180))
+  id=$(recorded runtime_id) || true
+  [ -n "$id" ] || { echo "error: no runtime recorded" >&2; exit 1; }
+  while :; do
+    records=$(aws logs filter-log-events --log-group-name "/aws/bedrock-agentcore/runtimes/$id-DEFAULT" \
+      --log-stream-name-prefix build-logs- --filter-pattern '"warmup hook"' --query 'events[].message' --output json)
+    jq -n --arg commit "$(recorded revision)" --arg digest "$(recorded image_digest)" --arg id "$id" \
+      --argjson records "$records" \
+      '{commit: $commit, image_digest: $digest, runtime_id: $id, records: $records}' >"$out"
+    jq -e '[.records[] | select(test("warmup hook \\((memory|disk)\\) succeeded")) | capture("\\((?<type>memory|disk)\\)").type]
+      | unique == ["disk", "memory"]' "$out" >/dev/null && break
+    [ "$SECONDS" -lt "$deadline" ] || { echo "error: no success record of both warmup hook calls" >&2; cat "$out" >&2; exit 1; }
+    sleep 10
+  done
+  cat "$out"
 }
 
 # Prints the ID of the runtime that an interrupted deploy created, or nothing.
@@ -205,6 +233,6 @@ cleanup() {
 }
 
 case "${1:-}" in
-  deploy | logs | cleanup) "$1" ;;
-  *) sed -n '2,11p' "$0" >&2; exit 2 ;;
+  deploy | logs | evidence | cleanup) "$1" ;;
+  *) sed -n '2,15p' "$0" >&2; exit 2 ;;
 esac
