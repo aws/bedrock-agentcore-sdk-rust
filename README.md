@@ -134,6 +134,24 @@ let reply = identity
     .await?;
 ```
 
+## Call AWS services with the workload identity of the agent
+
+AgentCore Runtime can send an encrypted workload identity context with an invocation. `WorkloadIdentityCredentials` exchanges it for credentials of the execution role that carry the workload identity of the agent. Build the AWS clients of the agent from the configuration that `configure` returns:
+
+```rust
+use bedrock_agentcore::identity::WorkloadIdentityCredentials;
+
+let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+let config = WorkloadIdentityCredentials::configure(&config);
+let s3 = aws_sdk_s3::Client::new(&config);
+```
+
+- Until an invocation carries a context, the clients use the execution role credentials.
+- After that, a call fails when the exchange fails. It does not go back to the execution role credentials.
+- Where the service does not support the exchange, the clients use the execution role credentials.
+- A task started with `tokio::spawn` needs `context::scope`, as for the workload access token.
+- A child process, such as the AWS CLI, uses the execution role credentials.
+
 ## Features
 
 | Feature | Default | Provides |
