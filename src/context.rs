@@ -127,6 +127,7 @@ struct Inner {
     request_id: String,
     workload_access_token: Option<WorkloadAccessToken>,
     oauth2_callback_url: Option<String>,
+    workload_identity_context: Option<String>,
     headers: HeaderMap,
     tasks: AsyncTasks,
 }
@@ -144,6 +145,7 @@ impl RequestContext {
                 request_id: String::new(),
                 workload_access_token: None,
                 oauth2_callback_url: None,
+                workload_identity_context: None,
                 headers: HeaderMap::new(),
                 tasks: AsyncTasks::new(),
             },
@@ -176,6 +178,13 @@ impl RequestContext {
         self.inner.oauth2_callback_url.as_deref()
     }
 
+    /// The encrypted workload identity context that AgentCore Runtime sent with this
+    /// invocation. `WorkloadIdentityCredentials` exchanges it for credentials.
+    #[cfg(feature = "identity")]
+    pub(crate) fn workload_identity_context(&self) -> Option<&str> {
+        self.inner.workload_identity_context.as_deref()
+    }
+
     /// The request headers that an agent may forward to other services.
     ///
     /// The map holds only `Authorization`, headers whose name starts with
@@ -203,6 +212,7 @@ impl fmt::Debug for RequestContext {
             .field("request_id", &self.inner.request_id)
             .field("workload_access_token", &self.inner.workload_access_token)
             .field("oauth2_callback_url", &self.inner.oauth2_callback_url.as_ref().map(|_| "<set>"))
+            .field("workload_identity_context", &self.inner.workload_identity_context.as_ref().map(|_| "<set>"))
             .field("headers", &self.inner.headers.keys().map(HeaderName::as_str).collect::<Vec<_>>())
             .finish()
     }
@@ -230,6 +240,14 @@ impl RequestContextBuilder {
     /// Sets the OAuth2 callback URL.
     pub fn oauth2_callback_url(mut self, url: impl Into<String>) -> Self {
         self.inner.oauth2_callback_url = Some(url.into());
+        self
+    }
+
+    /// Sets the encrypted workload identity context. The runtime server reads it from
+    /// the `X-Amzn-Bedrock-AgentCore-Runtime-Encrypted-Workload-Identity-Context`
+    /// header. It is not in [`RequestContext::headers`] and `Debug` does not show it.
+    pub fn workload_identity_context(mut self, context: impl Into<String>) -> Self {
+        self.inner.workload_identity_context = Some(context.into());
         self
     }
 

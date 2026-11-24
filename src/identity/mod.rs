@@ -86,10 +86,12 @@ mod poller;
 mod propagation;
 #[cfg(test)]
 mod tests;
+mod workload_identity;
 
 pub use api_key::{ApiKey, ApiKeyBuilder};
 pub use oauth2::{AccessToken, AuthFlow, AuthorizationUrl, Oauth2TokenBuilder};
 pub use propagation::WatPropagation;
+pub use workload_identity::WorkloadIdentityCredentials;
 
 /// Defines a credential type that follows [`WorkloadAccessToken`]: an owned string
 /// that `Debug` never prints.

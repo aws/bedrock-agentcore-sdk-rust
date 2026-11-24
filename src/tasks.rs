@@ -68,7 +68,6 @@ struct Inner {
     active: Mutex<HashMap<TaskId, Entry>>,
     /// Unix seconds of the last change between no active task and some. Written
     /// while `active` is locked.
-    #[cfg_attr(not(feature = "runtime"), expect(dead_code, reason = "only the runtime server reads it"))]
     changed: AtomicU64,
 }
 

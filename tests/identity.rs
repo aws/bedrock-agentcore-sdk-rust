@@ -373,3 +373,72 @@ async fn handler_dropped_at_the_shutdown_deadline_stops_polling() {
     tokio::time::sleep(Duration::from_millis(5500)).await;
     assert_eq!(rule.num_calls(), 1);
 }
+
+/// The encrypted workload identity context of a real request decides which
+/// credentials sign the AWS call of the handler.
+#[tokio::test]
+async fn workload_identity_context_header_decides_the_credentials_of_an_aws_call() {
+    use aws_sdk_bedrockagentcore::config::{BehaviorVersion, Credentials, SharedCredentialsProvider};
+    use bedrock_agentcore::identity::WorkloadIdentityCredentials;
+
+    const CONTEXT: &str = "x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context";
+    // The access key that signed each call of the handler, and the status of the next exchange.
+    let signed_by = Arc::new(Mutex::new(Vec::new()));
+    let exchange_status = Arc::new(Mutex::new(200u16));
+    let (calls, status) = (signed_by.clone(), exchange_status.clone());
+    let http_client = infallible_client_fn(move |request: http::Request<SdkBody>| {
+        let authorization = request.headers()["authorization"].to_str().unwrap();
+        let access_key = authorization.split_once("Credential=").unwrap().1.split('/').next().unwrap().to_owned();
+        let reply = |status: u16, body: Value| http::Response::builder().status(status).body(body.to_string()).unwrap();
+        if request.uri().path() != "/identities/GetIAMWorkloadIdentityCredentials" {
+            calls.lock().unwrap().push(access_key);
+            return reply(200, json!({ "workloadAccessToken": "token" }));
+        }
+        assert_eq!(access_key, "ANOTREAL", "the exchange is signed with the execution role credentials");
+        let body: Value = serde_json::from_slice(request.body().bytes().unwrap()).unwrap();
+        let context = body["mode"]["issue"]["encryptedContext"].as_str().unwrap();
+        let credentials = json!({
+            "accessKeyId": format!("KEY-FOR-{context}"),
+            "secretAccessKey": "secret",
+            "sessionToken": "session",
+            "expiration": "2099-01-01T00:00:00Z",
+        });
+        reply(*status.lock().unwrap(), json!({ "credentials": credentials }))
+    });
+    let config = aws_types::SdkConfig::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .region(Region::new("us-west-2"))
+        .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+        .http_client(http_client)
+        .build();
+    let client = Client::new(&WorkloadIdentityCredentials::configure(&config));
+    let handler = move |_payload: Value| {
+        let call = client.get_workload_access_token().workload_name("agent").send();
+        async move { call.await.map(|_| "called").map_err(|error| BoxError::from(error.to_string())) }
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+
+    // (session, context header, status of the exchange, status of the invocation, access key of the call)
+    let cases = [
+        ("session-1", None, 200, StatusCode::OK, Some("ANOTREAL")),
+        ("session-1", Some("CONTEXT-1"), 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-1")),
+        // A later invocation of the session without the header keeps the credentials.
+        ("session-1", None, 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-1")),
+        // The exchange fails for the next session. The handler's call is not sent.
+        ("session-2", Some("CONTEXT-2"), 403, StatusCode::INTERNAL_SERVER_ERROR, None),
+        ("session-2", Some("CONTEXT-2"), 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-2")),
+    ];
+    for (session, context, exchange, expected, access_key) in cases {
+        *exchange_status.lock().unwrap() = exchange;
+        let mut headers = vec![(SESSION, session)];
+        headers.extend(context.map(|context| (CONTEXT, context)));
+        let (status, reply) = server.invoke(&headers, "{}").await;
+        assert_eq!(status, expected, "{session} {context:?}: {reply}");
+        assert_eq!(
+            std::mem::take(&mut *signed_by.lock().unwrap()),
+            Vec::from_iter(access_key),
+            "{session} {context:?}"
+        );
+    }
+    server.stop().await;
+}

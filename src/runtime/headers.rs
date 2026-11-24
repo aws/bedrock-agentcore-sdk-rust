@@ -11,6 +11,7 @@ const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
 /// Read only when the canonical header is absent.
 const LEGACY_WORKLOAD_ACCESS_TOKEN: &str = "workloadaccesstoken";
 const OAUTH2_CALLBACK_URL: &str = "oauth2callbackurl";
+const WORKLOAD_IDENTITY_CONTEXT: &str = "x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context";
 pub(crate) const WARMUP_TYPE: &str = "x-amzn-bedrock-agentcore-runtime-warmup-type";
 const CUSTOM_PREFIX: &str = "x-amzn-bedrock-agentcore-runtime-custom-";
 
@@ -44,6 +45,9 @@ pub(crate) fn context(
     }
     if let Some(url) = text(headers, OAUTH2_CALLBACK_URL) {
         builder = builder.oauth2_callback_url(url);
+    }
+    if let Some(context) = text(headers, WORKLOAD_IDENTITY_CONTEXT) {
+        builder = builder.workload_identity_context(context);
     }
     for name in headers.keys().filter(|name| is_forwarded(name)) {
         // Empty values are dropped. Repeated values become one value, as in the TypeScript SDK.
