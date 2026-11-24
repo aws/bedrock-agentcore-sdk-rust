@@ -1299,6 +1299,8 @@ mod workload_identity {
             let data_plane = self.clone();
             let http_client = infallible_client_fn(move |request: http::Request<SdkBody>| {
                 assert_eq!(request.uri().path(), "/identities/GetIAMWorkloadIdentityCredentials");
+                // The service refuses a request that has no User-Agent header.
+                assert!(request.headers()["user-agent"].to_str().unwrap().starts_with("bedrock-agentcore-rust/"));
                 let authorization = request.headers()["authorization"].to_str().unwrap().to_owned();
                 let body = serde_json::from_slice(request.body().bytes().unwrap()).unwrap();
                 data_plane.requests.lock().unwrap().push((body, authorization));

@@ -37,6 +37,8 @@ use crate::context;
 const OPERATION: &str = "GetIAMWorkloadIdentityCredentials";
 const PATH: &str = "/identities/GetIAMWorkloadIdentityCredentials";
 const UNKNOWN_OPERATION: &str = "UnknownOperationException";
+const USER_AGENT: &str =
+    concat!("bedrock-agentcore-rust/", env!("CARGO_PKG_VERSION"), " (feature=workload-identity-credentials)");
 /// New credentials are requested when the current ones have less time left.
 const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(15 * 60);
 /// A failed refresh is an error when the current credentials have less time left.
@@ -325,7 +327,10 @@ impl WorkloadIdentityCredentials {
             .retry_classifier(TransientErrorClassifier::<ExchangeError>::new())
             .retry_classifier(HttpStatusCodeClassifier::new_from_codes(vec![429, 500, 502, 503, 504]))
             .serializer(|body: ExchangeRequest| {
-                let request = http::Request::post(PATH).header(http::header::CONTENT_TYPE, "application/json");
+                // The service refuses a request that has no User-Agent header.
+                let request = http::Request::post(PATH)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(http::header::USER_AGENT, USER_AGENT);
                 Ok(HttpRequest::try_from(request.body(SdkBody::from(body.0))?)?)
             })
             .deserializer(parse);
