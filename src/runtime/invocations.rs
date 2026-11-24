@@ -27,6 +27,24 @@ pub(crate) fn error_response(status: StatusCode, error: &str, details: Option<St
     (status, Json(body)).into_response()
 }
 
+/// A reply that refuses the request. AgentCore Runtime does not relay it to the
+/// caller, who is sent to the logs. The reason must therefore be in the logs.
+fn refused(status: StatusCode, error: &str, details: Option<String>) -> Response {
+    tracing::warn!(error, details, "invocation request refused");
+    error_response(status, error, details)
+}
+
+/// The reason of a body that does not fit the request type of the handler. Serde
+/// quotes the value that it did not expect, and the payload must stay out of the
+/// logs. Only the text for a missing field is known to hold no value.
+fn decode_reason(error: &serde_json::Error) -> String {
+    let text = error.to_string();
+    if error.classify() == serde_json::error::Category::Data && !text.starts_with("missing field") {
+        return format!("the body does not fit the request type at line {} column {}", error.line(), error.column());
+    }
+    text
+}
+
 pub(crate) async fn not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "Not found", None)
 }
@@ -73,37 +91,47 @@ async fn respond(
     body: Result<Bytes, BytesRejection>,
     request_id: String,
 ) -> (Response, Option<RequestContext>) {
+    let header_session = headers::session_id(headers);
+    if let Some(session_id) = &header_session {
+        tracing::Span::current().record("session_id", session_id.as_str());
+    }
     // Every field value and every member of a list must be `identity`.
     let unsupported = headers.get_all(CONTENT_ENCODING).iter().any(|value| {
         let codings = value.to_str().unwrap_or("?").split(',').map(str::trim);
         codings.filter(|coding| !coding.is_empty()).any(|coding| !coding.eq_ignore_ascii_case("identity"))
     });
     if unsupported {
-        return (error_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Content-Encoding", None), None);
+        return (refused(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported Content-Encoding", None), None);
     }
     let body = match body {
         Ok(body) => body,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return (error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", None), None);
+            return (refused(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", None), None);
         }
         Err(rejection) => {
             let details = Some(rejection.body_text());
-            return (error_response(StatusCode::BAD_REQUEST, "Failed to read request body", details), None);
+            return (refused(StatusCode::BAD_REQUEST, "Failed to read request body", details), None);
         }
     };
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(error) => {
-            return (error_response(StatusCode::BAD_REQUEST, "Invalid JSON", Some(error.to_string())), None);
+            return (refused(StatusCode::BAD_REQUEST, "Invalid JSON", Some(error.to_string())), None);
         }
     };
     let body_session =
         || payload.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
-    let Some(session_id) = headers::session_id(headers).or_else(body_session) else {
-        return (error_response(StatusCode::BAD_REQUEST, MISSING_SESSION, None), None);
+    let session_id = match header_session {
+        Some(session_id) => session_id,
+        None => {
+            let Some(session_id) = body_session() else {
+                return (refused(StatusCode::BAD_REQUEST, MISSING_SESSION, None), None);
+            };
+            tracing::Span::current().record("session_id", session_id.as_str());
+            session_id
+        }
     };
     drop(payload);
-    tracing::Span::current().record("session_id", session_id.as_str());
 
     let ctx = headers::context(headers, session_id, request_id, state.tasks.clone());
     let result = context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await;
@@ -115,6 +143,11 @@ async fn respond(
             context::sync_scope(ctx.clone(), || response.into_http(Some(&accept.join(",")), state.stream_heartbeat))
         }
         Err(HandlerError::Decode(error)) => {
+            tracing::warn!(
+                error = "Invalid request body format",
+                details = decode_reason(&error),
+                "invocation request refused"
+            );
             error_response(StatusCode::BAD_REQUEST, "Invalid request body format", Some(error.to_string()))
         }
         Err(HandlerError::Failed(error)) => {

@@ -56,8 +56,9 @@ type Events = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 ///
 /// # Streaming
 ///
-/// [`stream`](Self::stream) sends Server-Sent Events. The request must allow
-/// `text/event-stream` in its `Accept` header, otherwise the client receives `406`.
+/// [`stream`](Self::stream) sends Server-Sent Events. A request with no `Accept` header
+/// gets the stream, as the Python SDK sends it. A request whose `Accept` header does
+/// not allow `text/event-stream`, by the rules above, receives `406`.
 /// See [`stream`](Self::stream) for the event format and the error rules.
 ///
 /// # Status codes behind AgentCore Runtime
@@ -161,11 +162,12 @@ impl Response {
         let (status, json) = match self.kind {
             Kind::Http(response) => return *response,
             Kind::Stream(events, failed) => {
-                // Only the media range itself counts. A wildcard does not ask for a stream.
-                let asks_for_stream = |accept: &str| {
-                    media_ranges(accept).iter().any(|(media, allowed)| *allowed && media == "text/event-stream")
+                // A request with no Accept header accepts every type, as `*/*` does.
+                let allows_stream = |accept: &str| {
+                    let ranges = media_ranges(accept);
+                    ranges.is_empty() || allows(&ranges, "text/event-stream")
                 };
-                if accept.is_some_and(|accept| !asks_for_stream(accept)) {
+                if accept.is_some_and(|accept| !allows_stream(accept)) {
                     // Dropping the stream runs the handler's destructors, which can panic.
                     let _ = catch_unwind(AssertUnwindSafe(|| drop(events)));
                     return error_response(StatusCode::NOT_ACCEPTABLE, STREAM_NOT_ACCEPTED, None);

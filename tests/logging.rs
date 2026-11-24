@@ -134,6 +134,34 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
     let reason = logs.lines().find(|line| line.contains("the model is unavailable")).expect(&logs);
     assert!(reason.contains("ERROR") && reason.contains("request-789") && reason.contains("session-123"), "{reason}");
 
+    // The same holds for a request that the server refuses. (body, what the log must
+    // name, what it must not hold)
+    #[derive(serde::Deserialize)]
+    struct Typed {
+        #[allow(dead_code, reason = "the test only decodes it")]
+        count: u64,
+    }
+    let typed = |_request: Typed| async { Ok::<_, BoxError>("ok") };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(typed)).await;
+    let cases = [
+        // The session header is logged although the body cannot be parsed.
+        (r#"{"count": "#, "Invalid JSON", "EOF while parsing"),
+        ("{}", "Invalid request body format", "missing field `count`"),
+        // Serde quotes the value that has the wrong type. It is payload.
+        (r#"{"count":"SECRET-PAYLOAD"}"#, "Invalid request body format", "does not fit the request type at line 1"),
+    ];
+    for (n, (body, error, details)) in cases.into_iter().enumerate() {
+        let request_id = format!("request-refused-{n}");
+        let headers = [(SESSION, "session-123"), (REQUEST_ID, request_id.as_str())];
+        assert_eq!(server.invoke(&headers, body).await.0, StatusCode::BAD_REQUEST, "{body}");
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logs.lines().filter(|line| line.contains(&request_id)).collect();
+        let reason = lines.iter().find(|line| line.contains("invocation request refused")).expect(&logs);
+        assert!(reason.contains("WARN") && reason.contains(error) && reason.contains(details), "{reason}");
+        assert!(lines.iter().all(|line| line.contains("session-123") && !line.contains("SECRET")), "{lines:?}");
+    }
+    server.stop().await;
+
     // A handler that the shutdown deadline cancels is logged with the IDs of its invocation.
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
     let stuck = move |_payload: Value| {

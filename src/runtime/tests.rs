@@ -542,7 +542,7 @@ impl Drop for ReportOnDrop {
 }
 
 #[tokio::test]
-async fn stream_without_event_stream_accept_is_406_and_is_dropped_unpolled_within_the_context() {
+async fn stream_that_accept_refuses_is_406_and_is_dropped_unpolled_within_the_context() {
     let polled = Arc::new(AtomicBool::new(false));
     let dropped_in = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (flag, report) = (polled.clone(), dropped_in.clone());
@@ -559,10 +559,9 @@ async fn stream_without_event_stream_accept_is_406_and_is_dropped_unpolled_withi
     let not_acceptable = json!({ "error": "Streaming response requires Accept: text/event-stream header. \
         Please include this header in your request to receive streaming data." });
 
-    let refused = [None, Some("application/json"), Some("*/*"), Some("text/*"), Some("text/event-stream;q=0")];
+    let refused = ["application/json", "text/plain, application/*", "text/event-stream;q=0, */*"];
     for accept in refused {
-        let mut headers = vec![(SESSION, "refused-session")];
-        headers.extend(accept.map(|accept| ("accept", accept)));
+        let headers = [(SESSION, "refused-session"), ("accept", accept)];
         assert_eq!(
             app.invoke(&headers, "{}").await,
             (StatusCode::NOT_ACCEPTABLE, not_acceptable.clone()),
@@ -571,7 +570,16 @@ async fn stream_without_event_stream_accept_is_406_and_is_dropped_unpolled_withi
     }
     assert!(!polled.load(Ordering::SeqCst));
     // The server dropped each stream while the request context was still in place.
-    assert_eq!(*dropped_in.lock().unwrap(), ["refused-session"; 5]);
+    assert_eq!(*dropped_in.lock().unwrap(), ["refused-session"; 3]);
+
+    // A caller that names no type, or allows the type with a wildcard, gets the stream.
+    for accept in [None, Some("*/*"), Some("text/*"), Some("application/json, text/event-stream")] {
+        let mut headers = vec![(SESSION, "streamed-session")];
+        headers.extend(accept.map(|accept| ("accept", accept)));
+        let (status, reply_headers, body) = app.fetch("POST", "/invocations", &headers, "{}").await;
+        let content_type = reply_headers[CONTENT_TYPE].to_str().unwrap();
+        assert_eq!((status, content_type, body.is_empty()), (200, "text/event-stream", true), "{accept:?}");
+    }
 }
 
 /// An item that fails to serialize when it is `Broken` and whose serializer panics
@@ -793,7 +801,7 @@ async fn serialization_failure_is_a_json_500_and_the_server_keeps_working() {
 }
 
 #[tokio::test]
-async fn ping_time_changes_only_when_the_status_changes() {
+async fn ping_time_changes_only_when_the_status_changes_or_tracked_work_ran() {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let before = now();
     let app = App::new(BedrockAgentCoreApp::builder().invocation(echo));
@@ -823,6 +831,14 @@ async fn ping_time_changes_only_when_the_status_changes() {
     assert_eq!(idle_again["status"], "Healthy");
     assert!(time(&idle_again) > time(&busy), "the change to idle did not update the time: {idle_again}");
     assert_eq!(app.ping().await, idle_again);
+
+    // Work that starts and ends between two pings is seen by no ping. The session
+    // was not idle then, so the time moves although the status is the same.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    drop(app.1.track("short"));
+    let after_short_work = app.ping().await;
+    assert_eq!(after_short_work["status"], "Healthy");
+    assert!(time(&after_short_work) > time(&idle_again), "short work did not update the time: {after_short_work}");
 }
 
 /// The handler returns at once. Its work continues and keeps the app busy.

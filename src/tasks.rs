@@ -39,8 +39,12 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
 
 /// Identifies one tracked task of an [`AsyncTasks`] registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +66,10 @@ pub struct AsyncTasks {
 struct Inner {
     next_id: AtomicU64,
     active: Mutex<HashMap<TaskId, Entry>>,
+    /// Unix seconds of the last change between no active task and some. Written
+    /// while `active` is locked.
+    #[cfg_attr(not(feature = "runtime"), expect(dead_code, reason = "only the runtime server reads it"))]
+    changed: AtomicU64,
 }
 
 struct Entry {
@@ -87,14 +95,31 @@ impl AsyncTasks {
         // The conversion is the caller's code. It runs before the lock is taken.
         let entry = Entry { name: name.into(), started: Instant::now() };
         let id = TaskId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
-        self.active().insert(id, entry);
+        let mut active = self.active();
+        active.insert(id, entry);
+        if active.len() == 1 {
+            self.inner.changed.store(unix_seconds(), Ordering::Relaxed);
+        }
         id
     }
 
     /// Marks a task as finished. Returns `false` when the task is not active, for
     /// example because it was completed before.
     pub fn complete(&self, id: TaskId) -> bool {
-        self.active().remove(&id).is_some()
+        let mut active = self.active();
+        let removed = active.remove(&id).is_some();
+        if removed && active.is_empty() {
+            self.inner.changed.store(unix_seconds(), Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// The number of active tasks, and the Unix seconds of the last change between
+    /// no active task and some. The time is 0 when no task was ever registered.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn activity(&self) -> (usize, u64) {
+        let active = self.active();
+        (active.len(), self.inner.changed.load(Ordering::Relaxed))
     }
 
     /// Registers a task that stays active until the returned guard is dropped.
