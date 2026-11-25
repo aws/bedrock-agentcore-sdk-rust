@@ -25,19 +25,16 @@ struct Request {
 }
 
 async fn handle(request: Request, ctx: RequestContext) -> Result<Value, std::convert::Infallible> {
-    // The guard is created here and moved into the task. The task stays tracked
-    // until it ends, however it ends.
-    let guard = ctx.tasks().track("background work");
-    let task_id = guard.id();
-    let work = context::scope(ctx.clone(), async move {
-        let _guard = guard;
+    // `tracked` registers the task here and ties it to the work. The task stays
+    // tracked until the work ends, however it ends.
+    let work = ctx.tasks().tracked("background work", async move {
         tokio::time::sleep(Duration::from_secs(request.seconds)).await;
         tracing::info!("background work finished");
     });
     // `context::scope` carries the request context. The tracing span is separate:
     // `in_current_span` keeps the request ID and session ID on the task's log lines.
-    tokio::spawn(work.in_current_span());
-    Ok(json!({ "started": task_id.to_string(), "active_tasks": ctx.tasks().active_count() }))
+    tokio::spawn(context::scope(ctx.clone(), work).in_current_span());
+    Ok(json!({ "active_tasks": ctx.tasks().active_count() }))
 }
 
 #[tokio::main]
