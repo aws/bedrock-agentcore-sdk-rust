@@ -101,9 +101,14 @@ async fn panic_in_a_streaming_body_cuts_the_reply_of_an_invocation_and_of_a_cust
     let routes = axum::Router::new().route("/cut", axum::routing::get(|| async { panics() }));
     let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler).routes(routes)).await;
     for (method, path) in [("POST", "/invocations"), ("GET", "/cut")] {
-        let response = server.send(method, path, &[(SESSION, "s")], "{}").await;
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        assert!(response.bytes().await.is_err(), "{path}: the reply looks complete");
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let request = client().request(method, format!("{}{path}", server.base)).header(SESSION, "s").body("{}");
+        // The server can close the connection before or after it has sent the status.
+        let complete = match request.send().await {
+            Ok(response) => response.bytes().await.is_ok(),
+            Err(_) => false,
+        };
+        assert!(!complete, "{path}: the reply looks complete");
     }
     // The server still answers.
     assert_eq!(server.ping().await["status"], "Healthy");
