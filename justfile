@@ -25,6 +25,7 @@ test:
 
 # Format, lint, documentation and dependency checks.
 check:
+    python3 -m unittest discover -s .github/scripts -p 'test_release.py'
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
     cargo clippy --all-targets --no-default-features --locked -- -D warnings

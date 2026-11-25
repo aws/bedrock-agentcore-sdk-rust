@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version change (promote makes the current prerelease stable)
+        type: choice
+        required: true
+        options: [patch, minor, major, prerelease, promote]
+      channel:
+        description: Release channel (prerelease with stable continues the current channel or starts beta)
+        type: choice
+        required: true
+        options: [stable, alpha, beta, rc]
+      changelog:
+        description: Optional release notes (defaults to GitHub-generated notes from merged PRs)
+        type: string
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: prepare-sdk-release
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A PR opened with a GitHub App installation token gets the usual PR CI.
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        id: app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BUMP: ${{ inputs.bump }}
+          CHANNEL: ${{ inputs.channel }}
+          CHANGELOG: ${{ inputs.changelog }}
+        run: |
+          version=$(python3 .github/scripts/release.py version "$BUMP" "$CHANNEL")
+          previous=$(python3 .github/scripts/release.py current)
+          branch="release/v$version"
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref | startswith("release/v"))) | .html_url')
+          if [[ -n $open ]]; then echo "An open release PR already exists: $open"; exit 1; fi
+          notes="$RUNNER_TEMP/release-notes.md"
+          if [[ -n $CHANGELOG ]]; then
+            printf '%s\n' "$CHANGELOG" > "$notes"
+          else
+            previous_tag=()
+            if git show-ref --verify --quiet "refs/tags/v$previous"; then previous_tag=(-f "previous_tag_name=v$previous"); fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+              -f "tag_name=v$version" -f "target_commitish=$GITHUB_SHA" "${previous_tag[@]}" --jq .body > "$notes"
+          fi
+          python3 .github/scripts/release.py prepare "$version" "$notes"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git add Cargo.toml Cargo.lock integration/Cargo.lock CHANGELOG.md
+          git commit -m "chore: release v$version"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          kind=stable
+          if [[ $version == *-* ]]; then kind=prerelease; fi
+          {
+            echo "Release bedrock-agentcore $previous → $version ($kind)."
+            echo
+            echo 'Review the version and changelog, edit the notes if needed, and merge after CI passes.'
+            echo 'Once CI passes on the merge commit, approve the crate in the crates-io environment.'
+            echo
+            cat "$notes"
+          } > "$RUNNER_TEMP/pr.md"
+          gh pr create --base main --head "$branch" --title "Release v$version" --body-file "$RUNNER_TEMP/pr.md"
+
+  candidate:
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      branch: ${{ steps.pr.outputs.branch }}
+    steps:
+      - name: Identify the merged release PR tested by this CI run
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" | jq -r --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
+            .[] | select(.merged_at and .merge_commit_sha == $sha and .base.ref == "main" and
+            .head.repo.full_name == $repo and (.head.ref | test("^release/v[0-9][0-9A-Za-z.-]*$"))) |
+            "branch=" + .head.ref' >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: candidate
+    if: needs.candidate.outputs.branch != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      checksum: ${{ steps.package.outputs.checksum }}
+      toolchain: ${{ steps.rust.outputs.toolchain }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the release version and required environment reviewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.candidate.outputs.branch }}
+        run: |
+          [[ $BRANCH == "release/v$(python3 .github/scripts/release.py current)" ]]
+          gh api "repos/$GITHUB_REPOSITORY/environments/crates-io" |
+            jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and (.reviewers | length) > 0)'
+      - name: Select the packaging toolchain
+        id: rust
+        run: |
+          toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          rustup toolchain install "$toolchain" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+      - name: Verify the public crate and record its checksum and contents
+        id: package
+        run: bash .github/scripts/release-package.sh verify
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    concurrency: publish-sdk-release
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the verified toolchain
+        env:
+          TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish and verify the registry checksum
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.verify.outputs.toolchain }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          EXPECTED_CHECKSUM: ${{ needs.verify.outputs.checksum }}
+        run: bash .github/scripts/release-package.sh publish
+
+  github-release:
+    needs: [candidate, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - name: Tag the published commit and create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.candidate.outputs.branch }}
+        run: |
+          tag=${BRANCH#release/}
+          version=${tag#v}
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            [[ $(git rev-list -1 "refs/tags/$tag") == "$(git rev-parse HEAD)" ]]
+          else
+            git push origin "HEAD:refs/tags/$tag"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then exit 0; fi
+          prerelease=()
+          if [[ $version == *-* ]]; then prerelease=(--prerelease); fi
+          {
+            python3 .github/scripts/release.py notes
+            printf '\n    cargo add bedrock-agentcore@%s\n\n' "$version"
+            printf '[crates.io](https://crates.io/crates/bedrock-agentcore/%s) · [API documentation](https://docs.rs/bedrock-agentcore/%s/)\n' "$version" "$version"
+          } > "$RUNNER_TEMP/release.md"
+          gh release create "$tag" --verify-tag "${prerelease[@]}" --title "bedrock-agentcore $version" --notes-file "$RUNNER_TEMP/release.md"
