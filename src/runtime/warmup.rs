@@ -2,6 +2,7 @@ use std::{fmt, future::Future, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -10,14 +11,17 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::{
-    handler::{BoxError, BoxFuture, CatchPanic},
+    AppState,
+    body::seconds_since,
+    handler::{BoxError, BoxFuture, CatchPanic, Failure},
     headers::WARMUP_TYPE,
+    serve::AppRuntime,
 };
 use crate::{Error, ErrorKind};
 
 const MAX_PATH_CHARS: usize = 32;
 
-type Handler = Arc<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>;
+type Handler = Arc<dyn Fn() -> BoxFuture<Result<(), Failure>> + Send + Sync>;
 
 #[derive(Clone, Copy)]
 enum WarmupType {
@@ -184,19 +188,19 @@ impl WarmupHook {
         validate_path(&self.path).map_err(|reason| Error::new(ErrorKind::InvalidConfig, reason))
     }
 
-    pub(crate) fn add_route<S: Clone + Send + Sync + 'static>(self, router: Router<S>) -> Router<S> {
+    pub(super) fn add_route(self, router: Router<AppState>) -> Router<AppState> {
         let path = self.path.clone();
         let hook = Arc::new((self, Mutex::new(())));
         router.route(
             &path,
-            post(move |headers: HeaderMap| async move {
+            post(move |State(state): State<AppState>, headers: HeaderMap| async move {
                 let (hook, lock) = &*hook;
-                hook.respond(lock, &headers).await
+                hook.respond(lock, &headers, &state.runtime).await
             }),
         )
     }
 
-    async fn respond(&self, lock: &Mutex<()>, headers: &HeaderMap) -> Response {
+    async fn respond(&self, lock: &Mutex<()>, headers: &HeaderMap, runtime: &AppRuntime) -> Response {
         let started = Instant::now();
         let warmup_type = match warmup_type(headers) {
             Ok(warmup_type) => warmup_type,
@@ -214,26 +218,26 @@ impl WarmupHook {
             WarmupType::Disk => &self.disk,
         };
         let warmup_type = warmup_type.as_str();
-        let seconds = || started.elapsed().as_secs_f64();
+        let seconds = || seconds_since(started);
         let Some(handler) = handler else {
             tracing::info!(warmup_type, seconds = seconds(), "warmup skipped: the type has no handler");
             return Json(json!({ "status": "ok", "type": warmup_type, "result": "skipped" })).into_response();
         };
         let outcome = {
             let _running = lock.lock().await;
-            CatchPanic(Some(handler())).await
+            runtime.run(CatchPanic(Some(handler()))).await
         };
         let error = match outcome {
-            Some(Ok(())) => {
+            Ok(Ok(())) => {
                 tracing::info!(warmup_type, seconds = seconds(), "warmup completed");
                 return Json(json!({ "status": "ok", "type": warmup_type, "result": "completed" })).into_response();
             }
-            Some(Err(error)) => {
-                tracing::error!(warmup_type, seconds = seconds(), error, "warmup handler returned an error");
+            Ok(Err(Failure { error, causes })) => {
+                tracing::error!(warmup_type, seconds = seconds(), error, causes, "warmup handler returned an error");
                 error
             }
-            None => {
-                tracing::error!(warmup_type, seconds = seconds(), "the warmup handler panicked");
+            Err(panic) => {
+                tracing::error!(warmup_type, seconds = seconds(), panic, "the warmup handler panicked");
                 "Internal error".to_owned()
             }
         };
@@ -262,7 +266,7 @@ where
         let handler = handler.clone();
         // The call of the handler and the `Display` of its error are the customer's
         // code. Both run when this future is polled, inside the panic boundary.
-        Box::pin(async move { handler().await.map_err(|error| error.into().to_string()) })
+        Box::pin(async move { handler().await.map_err(|error| Failure::of(error.into())) })
     })
 }
 

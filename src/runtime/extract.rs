@@ -5,7 +5,7 @@ use axum::{
     response::Response,
 };
 
-use super::{AppState, body::ScopedBody, headers, invocations::error_response};
+use super::{AppState, body::ScopedBody, headers, invocations::error_response, response::ROUTE_HEARTBEAT};
 use crate::{RequestContext, context};
 
 /// Marks a request that runs on a route of the app.
@@ -21,7 +21,13 @@ const NOT_AN_APP_ROUTE: &str = "RequestContext is available only on routes added
 /// `RequestContext` extractor.
 pub(crate) async fn route_context(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     request.extensions_mut().insert(AppRoute);
-    let Some(session_id) = headers::session_id(request.headers()) else { return next.run(request).await };
+    // A stream that the route returns uses the heartbeat of the app.
+    let heartbeat = state.stream_heartbeat;
+    let run = move |request: Request| ROUTE_HEARTBEAT.scope(heartbeat, next.run(request));
+    let runtime = state.runtime;
+    let Ok(Some(session_id)) = headers::session_id(request.headers()) else {
+        return runtime.run(run(request)).await.map(|body| runtime.pump(body));
+    };
     let request_id = headers::request_id(request.headers());
     let ctx = headers::context(
         request.headers(),
@@ -31,9 +37,9 @@ pub(crate) async fn route_context(State(state): State<AppState>, mut request: Re
         state.workload_identity_contexts.clone(),
     );
     request.extensions_mut().insert(ctx.clone());
-    let response = context::scope(ctx.clone(), next.run(request)).await;
+    let response = runtime.run(context::scope(ctx.clone(), run(request))).await;
     // The body can be a stream that is read after the handler has returned.
-    response.map(|body| ScopedBody::wrap_route(body, ctx))
+    response.map(|body| runtime.pump(ScopedBody::wrap_route(body, ctx)))
 }
 
 /// On a route added with [`Builder::routes`](super::Builder::routes), a handler can

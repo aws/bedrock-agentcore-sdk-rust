@@ -73,6 +73,9 @@ struct AppState {
     tasks: AsyncTasks,
     workload_identity_contexts: crate::context::WorkloadIdentityContexts,
     stream_heartbeat: Duration,
+    body_limit: usize,
+    in_flight: invocations::InFlight,
+    runtime: serve::AppRuntime,
 }
 
 /// Configures a [`BedrockAgentCoreApp`]. Create one with [`BedrockAgentCoreApp::builder`].
@@ -105,15 +108,30 @@ impl Builder {
     ///
     /// Without it the status is automatic: `HealthyBusy` while the app's
     /// [`AsyncTasks`] registry has an active task, otherwise `Healthy`. With it, the
-    /// function's result is used and the registry is not consulted.
+    /// function returns a [`PingStatus`], which is used as it is, or `None`, which
+    /// means the automatic status:
+    ///
+    /// ```
+    /// # use std::sync::atomic::{AtomicBool, Ordering};
+    /// # use bedrock_agentcore::runtime::{BedrockAgentCoreApp, PingStatus};
+    /// static INDEXING: AtomicBool = AtomicBool::new(false);
+    ///
+    /// # let builder = BedrockAgentCoreApp::builder();
+    /// // Busy while the index is built, otherwise busy while a task is tracked.
+    /// builder.ping(|| INDEXING.load(Ordering::Relaxed).then_some(PingStatus::HealthyBusy));
+    /// ```
     ///
     /// The function runs for every ping, so it must return at once and must not
-    /// block. If it panics, the server logs a warning and uses the automatic status.
-    pub fn ping<F>(mut self, handler: F) -> Self
+    /// block. If it panics, the server uses the automatic status. It logs a warning
+    /// when the function starts to panic, not for each ping. The panic hook of the
+    /// process still prints every panic, and AgentCore Runtime pings a session every
+    /// two seconds, so the function should never panic.
+    pub fn ping<F, S>(mut self, handler: F) -> Self
     where
-        F: Fn() -> PingStatus + Send + Sync + 'static,
+        F: Fn() -> S + Send + Sync + 'static,
+        S: Into<Option<PingStatus>>,
     {
-        self.ping = Some(std::sync::Arc::new(handler));
+        self.ping = Some(std::sync::Arc::new(move || handler().into()));
         self
     }
 
@@ -137,14 +155,32 @@ impl Builder {
 
     /// Sets how often a quiet [`Response::stream`] sends an SSE comment line to keep
     /// the connection open. The default is 30 seconds. The interval must be greater
-    /// than zero.
+    /// than zero. With `Duration::MAX` a stream sends no comment lines.
+    ///
+    /// Choose an interval that is shorter than the time your callers wait for a
+    /// byte. The AWS CLI and boto3 wait 60 seconds by default. AgentCore Runtime
+    /// ends a response that sends no byte for 15 minutes.
+    ///
+    /// The heartbeat starts when the handler has returned the stream. While the
+    /// handler runs, the server sends nothing. [`Response::stream`] shows how to do
+    /// slow work inside the stream.
+    ///
+    /// The setting applies to `POST /invocations` and to the routes given to
+    /// [`routes`](Self::routes). A [`Response::stream`] that is returned from a
+    /// route outside the app uses the default.
     pub fn stream_heartbeat(mut self, interval: Duration) -> Self {
         self.stream_heartbeat = interval;
         self
     }
 
     /// Sets how long a shutdown waits for requests in flight and tracked background
-    /// tasks. The default is 30 seconds. See [`BedrockAgentCoreApp::run`].
+    /// tasks. The default is 10 seconds. See [`BedrockAgentCoreApp::run`].
+    ///
+    /// AgentCore Runtime ends the process a short time after it sends SIGTERM: about
+    /// 10 seconds in tests against the service. With a longer grace period the
+    /// process ends first, so the server never cancels the requests in flight, their
+    /// callers get no `503`, and the warnings that name the unfinished work are not
+    /// written.
     ///
     /// With `Duration::MAX` the shutdown has no deadline and waits until everything
     /// has finished.
@@ -305,6 +341,9 @@ impl Builder {
             tasks,
             workload_identity_contexts: Default::default(),
             stream_heartbeat: self.stream_heartbeat,
+            body_limit: self.body_limit,
+            in_flight: Default::default(),
+            runtime: Default::default(),
         };
         let (body_limit, routes, layers, warmup_hook) = (self.body_limit, self.routes, self.layers, self.warmup_hook);
         let has_routes = !routes.is_empty();
@@ -367,12 +406,7 @@ impl fmt::Debug for Builder {
 
 /// The configuration error for a panic of axum or of a layer during `build`.
 fn rejected(stage: &str, panic: Box<dyn Any + Send>) -> Error {
-    let reason = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("the panic has no text");
-    Error::new(ErrorKind::InvalidConfig, format!("{stage}: {reason}"))
+    Error::new(ErrorKind::InvalidConfig, format!("{stage}: {}", handler::panic_text(panic.as_ref())))
 }
 
 /// An HTTP server that implements the AgentCore Runtime contract.
@@ -396,7 +430,7 @@ impl BedrockAgentCoreApp {
             bind: None,
             body_limit: DEFAULT_BODY_LIMIT,
             stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
-            shutdown_grace: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(10),
             routes: Vec::new(),
             layers: Vec::new(),
             warmup_hook: None,
@@ -406,12 +440,28 @@ impl BedrockAgentCoreApp {
     /// Binds the configured address and serves until the process receives SIGTERM or
     /// Ctrl-C.
     ///
+    /// # Threads
+    ///
+    /// The server reads requests and answers `GET /ping` on a thread of its own.
+    /// The invocation handler, the stream of its reply, the routes given to
+    /// [`Builder::routes`] and the warmup handlers run on the tokio runtime that
+    /// calls this method, as tasks of that runtime. A handler that blocks its thread
+    /// therefore does not stop the health check, as in the Python SDK. It still
+    /// delays the other work of that runtime thread, so blocking work belongs in
+    /// `tokio::task::spawn_blocking`. A layer given to [`Builder::layer`] runs on the
+    /// server thread and must not block.
+    ///
+    /// The same holds for the `serve` methods. A router from [`router`](Self::router)
+    /// that you serve yourself runs all of its code in the task of the connection.
+    ///
     /// # Shutdown
     ///
-    /// On the signal the server stops accepting connections. Requests in flight,
-    /// streams and tracked background tasks ([`crate::tasks`]) then get the grace
-    /// period to finish ([`Builder::shutdown_grace`], 30 seconds by default). The grace
-    /// period starts at the signal, not at startup.
+    /// On the signal the server stops accepting connections. It logs one warning for
+    /// each invocation in flight, with its request ID and session ID, and one line
+    /// with the tracked background tasks. Requests in flight, streams and tracked
+    /// background tasks ([`crate::tasks`]) then get the grace period to finish
+    /// ([`Builder::shutdown_grace`], 10 seconds by default). The grace period starts
+    /// at the signal, not at startup.
     ///
     /// When everything finishes in time, this method returns `Ok`. Otherwise, at the
     /// end of the grace period the server cancels the requests that are still in
@@ -419,6 +469,9 @@ impl BedrockAgentCoreApp {
     /// client gets a `503` reply. A response body that is still being sent fails, and
     /// its stream is dropped. The server then waits up to half a second for its
     /// connections to close and returns [`ErrorKind::ShutdownTimeout`].
+    ///
+    /// A caller behind AgentCore Runtime does not see a reply that the agent cuts. In
+    /// tests against the service it received such a reply as a complete one.
     ///
     /// Cancellation takes effect when the handler or the stream is next polled. Two
     /// kinds of work can therefore outlast the return of this method, until they end
@@ -483,7 +536,8 @@ impl BedrockAgentCoreApp {
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), Error> {
         let router = self.standalone_router();
-        let shutdown = serve::Shutdown { grace: self.shutdown_grace, tasks: self.state.tasks };
+        let AppState { tasks, in_flight, runtime, .. } = self.state;
+        let shutdown = serve::Shutdown { grace: self.shutdown_grace, tasks, in_flight, runtime };
         serve::serve(listener, router, signal, shutdown).await
     }
 
