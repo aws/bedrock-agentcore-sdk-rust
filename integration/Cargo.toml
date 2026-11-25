@@ -16,9 +16,9 @@ live = ["dep:aws-sdk-bedrockagentcore", "dep:aws-sdk-bedrockagentcorecontrol", "
 
 [dependencies]
 aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-bedrockagentcore = { version = "1", optional = true }
-aws-sdk-bedrockagentcorecontrol = { version = "1", optional = true }
-aws-sdk-cognitoidentityprovider = { version = "1", optional = true }
+aws-sdk-bedrockagentcore = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-bedrockagentcorecontrol = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-cognitoidentityprovider = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 axum = { version = "0.8.9", default-features = false }
 bedrock-agentcore = { path = "..", default-features = false, features = ["runtime", "identity"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
