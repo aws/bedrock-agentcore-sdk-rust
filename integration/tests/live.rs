@@ -432,7 +432,17 @@ async fn invocation_that_the_service_ends_gets_the_503_of_the_shutdown_deadline(
     let client = Client::new(&aws_config::load_from_env().await);
     let payload = json!({ "action": "wait", "seconds": IDLE_WAIT_SECONDS });
     let started = Instant::now();
-    let error = call(&client, &new_session(), "application/json", None, payload).await.expect_err("expected an error");
+    // No coverage is collected: the process of this session ends with the reply.
+    let error = client
+        .invoke_agent_runtime()
+        .agent_runtime_arn(required_env("AGENT_RUNTIME_ARN"))
+        .runtime_session_id(new_session())
+        .content_type("application/json")
+        .accept("application/json")
+        .payload(Blob::new(payload.to_string()))
+        .send()
+        .await
+        .expect_err("expected an error");
     let (took, service_error) = (started.elapsed(), error.into_service_error());
     assert!(service_error.is_runtime_client_error(), "{service_error:?}");
     assert!(service_error.to_string().contains("(503)"), "after {took:?}: {service_error}");
