@@ -28,6 +28,7 @@ const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
 const WAT: &str = "x-amz-bedrock-agentcore-identity-wat";
 const LEGACY_WAT: &str = "workloadaccesstoken";
 const CUSTOM: &str = "x-amzn-bedrock-agentcore-runtime-custom-tenant";
+const IDENTITY_CONTEXT: &str = "x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context";
 const MISSING_SESSION: &str =
     "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header or request body.";
 
@@ -145,6 +146,8 @@ async fn session_and_request_id_reach_the_handler() {
         (Some(""), body_only, "from-body"),
         // The value is used as given. The server does not trim it or check its length.
         (None, r#"{"sessionId":" "}"#, " "),
+        // The API sets no pattern for a session ID.
+        (Some("caf\u{e9}-\u{2713}"), body_only, "caf\u{e9}-\u{2713}"),
     ];
     for (header, body, session) in cases {
         let mut headers = vec![(REQUEST_ID, "req-1")];
@@ -189,8 +192,8 @@ async fn rejections_follow_the_documented_order() {
         (&[], r#"["sessionId"]"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
         (&session, r#"{"wrong":"shape"}"#, StatusCode::BAD_REQUEST, "Invalid request body format", true),
         (&session, r#"{"prompt":"fail"}"#, StatusCode::INTERNAL_SERVER_ERROR, "the model is unavailable", false),
-        (&session, &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", false),
-        (&[], &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", false),
+        (&session, &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", true),
+        (&[], &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", true),
     ];
     for (headers, body, status, error, has_details) in cases {
         let (actual, reply) = app.invoke(headers, body.to_owned()).await;
@@ -240,9 +243,21 @@ async fn context_holds_identity_fields_and_only_allowlisted_headers() {
         ("x-amzn-trace-id", "no"),
         ("cookie", "no"),
         ("x-custom", "no"),
+        (IDENTITY_CONTEXT, "no"),
     ];
     let (_, reply) = app.invoke(&headers, "{}").await;
     assert_eq!(reply["headers"], json!({ "authorization": "Bearer abc", CUSTOM: "a, b" }));
+    // A header that the allowlist of the agent runtime lets through is readable,
+    // and it is not among the headers to forward.
+    let names = |_payload: Value, ctx: RequestContext| async move {
+        Ok::<_, BoxError>(ctx.request_headers().keys().map(|name| name.to_string()).collect::<Vec<_>>())
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(names));
+    let (_, received) = app.invoke(&headers, "{}").await;
+    let received = received.as_array().unwrap();
+    let names = [SESSION, "authorization", CUSTOM, "x-amzn-trace-id", "cookie", "x-custom"];
+    assert!(names.iter().all(|name| received.contains(&json!(name))), "{received:?}");
+    assert!(!received.contains(&json!(IDENTITY_CONTEXT)), "{received:?}");
 }
 
 /// Two invocations are inside their handlers at the same time, on one app or on two.
@@ -304,6 +319,9 @@ async fn replies(command: Command) -> Result<Response, BoxError> {
         "no-content" => {
             Response::from_http(axum::http::Response::builder().status(StatusCode::NO_CONTENT).body(().into())?)
         }
+        // HTTP allows no body for these two statuses.
+        "no-content-value" => Response::with_status(StatusCode::NO_CONTENT, json!({ "not": "sent" })),
+        "not-modified-value" => Response::with_status(StatusCode::NOT_MODIFIED, "not sent"),
         "big" => Response::json(command.big),
         "panic" => panic!("SECRET panic detail"),
         other => return Err(format!("unknown reply {other}").into()),
@@ -319,7 +337,7 @@ async fn replies_are_encoded_by_accept_and_raw_responses_are_not() {
     let string_json = r#""line 1\n\"quoted\"""#.as_bytes();
     // (reply, Accept, status, content type, body)
     type Case<'a> = (&'a str, Option<&'a str>, u16, &'a str, &'a [u8]);
-    let cases: [Case; 14] = [
+    let cases: [Case; 16] = [
         ("string", None, 200, JSON, string_json),
         ("string", Some("text/plain"), 200, TEXT, b"line 1\n\"quoted\""),
         ("string", Some("application/octet-stream"), 200, BINARY, string_json),
@@ -334,6 +352,8 @@ async fn replies_are_encoded_by_accept_and_raw_responses_are_not() {
         ("raw", Some("text/plain"), 202, "application/x-custom", &[0, 159, 255]),
         ("raw", None, 202, "application/x-custom", &[0, 159, 255]),
         ("no-content", Some("application/json"), 204, "", b""),
+        ("no-content-value", None, 204, "", b""),
+        ("not-modified-value", Some("text/plain"), 304, "", b""),
     ];
     for (reply, accept, status, content_type, body) in cases {
         let mut headers = vec![(SESSION, "s")];
@@ -705,6 +725,32 @@ async fn quiet_stream_gets_heartbeat_comments_and_an_empty_stream_just_ends() {
         |_payload: Value| async { Ok::<_, BoxError>(Response::stream(stream::empty::<Result<Value, BoxError>>())) };
     let app = App::new(BedrockAgentCoreApp::builder().invocation(empty));
     assert_eq!(next_event(&mut app.stream("s").await).await, None);
+
+    // The longest interval cannot be added to the clock. The stream still sends its item.
+    let (sender, handler) = channel_handler::<Value>();
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler).stream_heartbeat(Duration::MAX));
+    let mut frames = app.stream("s").await;
+    sender.send(Ok(json!(1))).unwrap();
+    assert_eq!(next_event(&mut frames).await.as_deref(), Some("data: 1\n\n"));
+}
+
+/// A stream that a route of the app returns uses the heartbeat of the app, with or
+/// without the session header.
+#[tokio::test]
+async fn stream_from_a_customer_route_uses_the_heartbeat_of_the_app() {
+    let quiet = || async { Response::stream(stream::pending::<Result<Value, BoxError>>()) };
+    let builder = BedrockAgentCoreApp::builder()
+        .invocation(echo)
+        .routes(Router::new().route("/quiet", get(quiet)))
+        .stream_heartbeat(Duration::from_millis(20));
+    let app = App::new(builder);
+    let headers: [&[(&str, &str)]; 2] = [&[], &[(SESSION, "s")]];
+    for headers in headers {
+        let response = app.send("GET", "/quiet", headers, Body::empty()).await;
+        let mut frames: Frames = Box::pin(response.into_body().into_data_stream());
+        // The default interval is 30 seconds, longer than `next_event` waits.
+        assert_eq!(next_event(&mut frames).await.as_deref(), Some(":\n\n"));
+    }
 }
 
 /// Two streams are read in turns. Each item reports the session that is ambient while
@@ -878,12 +924,14 @@ async fn work_tracked_through_the_context_keeps_the_app_busy_after_the_reply() {
 async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
     const BUSY: u8 = 1;
     const PANIC: u8 = 2;
+    const AUTOMATIC: u8 = 3;
     let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let read = mode.clone();
     let custom = move || match read.load(Ordering::SeqCst) {
-        BUSY => PingStatus::HealthyBusy,
+        BUSY => Some(PingStatus::HealthyBusy),
         PANIC => panic!("the custom ping handler failed"),
-        _ => PingStatus::Healthy,
+        AUTOMATIC => None,
+        _ => Some(PingStatus::Healthy),
     };
     let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).ping(custom));
     let status = || async { app.ping().await["status"].as_str().unwrap().to_owned() };
@@ -902,6 +950,17 @@ async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
     assert_eq!(app.ping().await, busy, "the fallback status is busy too, so the time stays");
     drop(guard);
     assert_eq!(status().await, "Healthy");
+
+    // A handler that returns `None` leaves the status to the task registry.
+    mode.store(AUTOMATIC, Ordering::SeqCst);
+    let guard = app.1.track("seen when the handler decides nothing");
+    assert_eq!(status().await, "HealthyBusy");
+    drop(guard);
+    assert_eq!(status().await, "Healthy");
+
+    // A handler can also return the status itself.
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).ping(|| PingStatus::HealthyBusy));
+    assert_eq!(app.ping().await["status"], "HealthyBusy");
 }
 
 #[derive(Clone)]

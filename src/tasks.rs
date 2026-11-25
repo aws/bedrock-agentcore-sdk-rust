@@ -5,22 +5,24 @@
 //! [`AsyncTasks`] records the work that should keep a session alive after the
 //! invocation that started it has returned.
 //!
-//! Tracking does not run, cancel or wait for the work. It only counts it. Move the
-//! [`TaskGuard`] into the work itself, so that the count follows the real lifetime of
-//! the work:
+//! Tracking does not run, cancel or wait for the work. It only counts it.
+//! [`AsyncTasks::tracked`] ties the count to the work itself, so that it follows the
+//! real lifetime of the work:
 //!
 //! ```
 //! # use bedrock_agentcore::{RequestContext, context};
 //! # async fn long_job() {}
 //! # async fn handler(ctx: RequestContext) {
-//! // Create the guard before the task is scheduled, then move it into the task.
-//! let guard = ctx.tasks().track("long job");
-//! tokio::spawn(context::scope(ctx.clone(), async move {
-//!     let _guard = guard;
-//!     long_job().await;
-//! }));
+//! // The task is registered here, before it is scheduled.
+//! let job = ctx.tasks().tracked("long job", long_job());
+//! tokio::spawn(context::scope(ctx.clone(), job));
 //! # }
 //! ```
+//!
+//! [`AsyncTasks::track`] returns the [`TaskGuard`] for work that is not one future.
+//! Bind the guard to a name inside the work: `let _guard = guard;`. The pattern
+//! `let _ = guard;` does not move the guard into a `move` block, so the guard stays
+//! in the handler and the work is not tracked.
 //!
 //! `context::scope` carries the request context into the task, not the tracing span.
 //! To keep the request ID and session ID on the task's log lines, also attach the
@@ -89,7 +91,9 @@ impl AsyncTasks {
     }
 
     /// Registers a task. It stays active until [`complete`](Self::complete) is called
-    /// with the returned ID. Prefer [`track`](Self::track), which cannot be forgotten.
+    /// with the returned ID. Prefer [`tracked`](Self::tracked) or
+    /// [`track`](Self::track), which cannot be forgotten.
+    #[must_use = "pass this ID to complete(), or the task stays active"]
     pub fn add(&self, name: impl Into<String>) -> TaskId {
         // The conversion is the caller's code. It runs before the lock is taken.
         let entry = Entry { name: name.into(), started: Instant::now() };
@@ -124,6 +128,20 @@ impl AsyncTasks {
     /// Registers a task that stays active until the returned guard is dropped.
     pub fn track(&self, name: impl Into<String>) -> TaskGuard {
         TaskGuard { tasks: self.clone(), id: self.add(name) }
+    }
+
+    /// Registers a task now and returns `future` with the task tied to it. The task
+    /// stays active until the returned future completes, panics or is dropped.
+    pub fn tracked<N, F>(&self, name: N, future: F) -> impl Future<Output = F::Output> + use<N, F>
+    where
+        N: Into<String>,
+        F: Future,
+    {
+        let guard = self.track(name);
+        async move {
+            let _guard = guard;
+            future.await
+        }
     }
 
     /// The number of active tasks.
@@ -259,7 +277,7 @@ mod tests {
     fn name_conversion_runs_outside_the_registry_lock() {
         let tasks = AsyncTasks::new();
         let _first = tasks.track(CountsTasks(tasks.clone()));
-        tasks.add(CountsTasks(tasks.clone()));
+        let _second = tasks.add(CountsTasks(tasks.clone()));
         assert_eq!(names(&tasks), ["task number 1", "task number 2"]);
     }
 
@@ -280,19 +298,13 @@ mod tests {
         let tasks = AsyncTasks::new();
         let (release, gate) = tokio::sync::oneshot::channel::<()>();
 
-        // Finishes by itself.
-        let guard = tasks.track("finishes");
-        let finishes = tokio::spawn(async move {
-            let _guard = guard;
+        // Finishes by itself. `tracked` registers the task before the work is scheduled.
+        let finishes = tokio::spawn(tasks.tracked("finishes", async move {
             let _ = gate.await;
-        });
+        }));
         // Is cancelled before its first poll: this runtime has one thread and the
         // test does not yield before the abort.
-        let guard = tasks.track("cancelled");
-        let cancelled = tokio::spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
+        let cancelled = tokio::spawn(tasks.tracked("cancelled", std::future::pending::<()>()));
         // Blocking work outlives the async task that started it.
         let guard = tasks.track("blocking");
         let (unblock, blocked) = std::sync::mpsc::channel::<()>();

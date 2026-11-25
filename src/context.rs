@@ -80,17 +80,30 @@ pub fn current() -> Option<RequestContext> {
 /// # Errors
 ///
 /// [`ErrorKind::MissingWorkloadToken`] when the call runs outside an invocation, or
-/// when the context has no token or an empty one.
+/// when the context has no token or an empty one. The text says which.
 pub fn workload_access_token() -> Result<WorkloadAccessToken, Error> {
-    current()
+    let ctx = current();
+    ctx.as_ref()
         .and_then(|ctx| ctx.workload_access_token().cloned())
         .filter(|token| !token.expose().is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::MissingWorkloadToken,
-                "No nonempty workload access token in the current request context.",
-            )
-        })
+        .ok_or_else(|| missing_workload_access_token(ctx.is_some()))
+}
+
+/// The error for a call that finds no workload access token. The text names the
+/// cause and what removes it.
+pub(crate) fn missing_workload_access_token(in_request_context: bool) -> Error {
+    let message = if in_request_context {
+        "No workload access token: the invocation carried none. AgentCore Runtime sends a token only when the \
+         caller names a user: a runtimeUserId with IAM authorization, which needs the \
+         bedrock-agentcore:InvokeAgentRuntimeForUser permission, or a JWT. A local call must send a token of a \
+         workload identity in the X-Amz-Bedrock-AgentCore-Identity-WAT header. The identity module \
+         documentation shows how to get one."
+    } else {
+        "No workload access token: this call ran outside a request context, for example in a task started with \
+         tokio::spawn. Wrap the future of the task in bedrock_agentcore::context::scope(ctx.clone(), ..), or give \
+         the operation a token with .workload_access_token(..)."
+    };
+    Error::new(ErrorKind::MissingWorkloadToken, message)
 }
 
 /// A workload access token of AgentCore Identity.
@@ -158,6 +171,7 @@ struct Inner {
     oauth2_callback_url: Option<String>,
     workload_identity_contexts: WorkloadIdentityContexts,
     headers: HeaderMap,
+    request_headers: HeaderMap,
     tasks: AsyncTasks,
 }
 
@@ -176,6 +190,7 @@ impl RequestContext {
                 oauth2_callback_url: None,
                 workload_identity_contexts: WorkloadIdentityContexts::default(),
                 headers: HeaderMap::new(),
+                request_headers: HeaderMap::new(),
                 tasks: AsyncTasks::new(),
             },
         }
@@ -190,6 +205,11 @@ impl RequestContext {
 
     /// The request ID. It comes from the `X-Amzn-Bedrock-AgentCore-Runtime-Request-Id`
     /// header. The SDK generates a UUID when the header is absent.
+    ///
+    /// In tests against AgentCore Runtime the service did not send this header, so
+    /// the ID of a deployed agent is the generated UUID. It is not the request ID
+    /// that the caller of `InvokeAgentRuntime` receives. To find the log lines of a
+    /// call, search for the session ID.
     pub fn request_id(&self) -> &str {
         &self.inner.request_id
     }
@@ -203,6 +223,12 @@ impl RequestContext {
     }
 
     /// The OAuth2 callback URL from the `OAuth2CallbackUrl` header.
+    ///
+    /// AgentCore Runtime does not add this header. In tests against the service it
+    /// passed the header on only when the caller sent it and the request header
+    /// allowlist of the agent runtime named it. An agent that needs a callback URL
+    /// on AgentCore Runtime sets it on the request, with
+    /// `Oauth2TokenBuilder::callback_url`.
     pub fn oauth2_callback_url(&self) -> Option<&str> {
         self.inner.oauth2_callback_url.as_deref()
     }
@@ -224,6 +250,18 @@ impl RequestContext {
     /// sensitive, so `Debug` output of the map does not show it.
     pub fn headers(&self) -> &HeaderMap {
         &self.inner.headers
+    }
+
+    /// The headers of the request as the server received them. They include the
+    /// headers that the `requestHeaderAllowlist` of the agent runtime lets through,
+    /// such as an `X-Api-Key` header, and the `Accept` header.
+    ///
+    /// The encrypted workload identity context is not in the map. A header that the
+    /// request repeats has one entry for each value. Every value is marked
+    /// sensitive, so `Debug` output of the map does not show it. Forward only the
+    /// headers of [`headers`](Self::headers) to other services.
+    pub fn request_headers(&self) -> &HeaderMap {
+        &self.inner.request_headers
     }
 }
 
@@ -299,6 +337,15 @@ impl RequestContextBuilder {
     pub fn header(mut self, name: HeaderName, mut value: HeaderValue) -> Self {
         value.set_sensitive(true);
         self.inner.headers.append(name, value);
+        self
+    }
+
+    /// Adds one entry to [`RequestContext::request_headers`].
+    ///
+    /// The value is marked sensitive, so its `Debug` output does not show it.
+    pub fn request_header(mut self, name: HeaderName, mut value: HeaderValue) -> Self {
+        value.set_sensitive(true);
+        self.inner.request_headers.append(name, value);
         self
     }
 
@@ -395,10 +442,16 @@ mod tests {
         assert_eq!(with(Some("SECRET-TOKEN")).await.unwrap().expose(), "SECRET-TOKEN");
 
         // Outside a context, without a token, and with the empty token of a hand-built context.
-        for missing in [workload_access_token(), with(None).await, with(Some("")).await] {
+        let (outside, carried_none) = ("this call ran outside a request context", "the invocation carried none");
+        let missing = [
+            (workload_access_token(), outside),
+            (with(None).await, carried_none),
+            (with(Some("")).await, carried_none),
+        ];
+        for (missing, cause) in missing {
             let error = missing.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::MissingWorkloadToken);
-            assert_eq!(error.to_string(), "No nonempty workload access token in the current request context.");
+            assert!(error.to_string().contains(cause), "{error}");
         }
         // The borrowed getter still returns the empty token as it was given.
         let ctx = RequestContext::builder("s").workload_access_token(WorkloadAccessToken::new("")).build();

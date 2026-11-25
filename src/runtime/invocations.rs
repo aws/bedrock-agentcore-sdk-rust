@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 
 use axum::{
     Json,
@@ -13,11 +16,66 @@ use axum::{
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use super::{AppState, body::ScopedBody, handler::HandlerError, headers, response::StreamFailed};
+use super::{
+    AppState,
+    body::{ScopedBody, seconds_since},
+    handler::{Failure, HandlerError},
+    headers,
+    response::StreamFailed,
+};
 use crate::{RequestContext, context};
 
 const MISSING_SESSION: &str =
     "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header or request body.";
+const SESSION_NOT_UTF8: &str =
+    "Invalid sessionId. The x-amzn-bedrock-agentcore-runtime-session-id header is not UTF-8.";
+
+/// The invocations whose reply is not complete, each with its span, which holds the
+/// request ID and the session ID. The shutdown names them in the log.
+#[derive(Clone, Default)]
+pub(crate) struct InFlight(Arc<Mutex<Flights>>);
+
+#[derive(Default)]
+struct Flights {
+    entered: u64,
+    spans: Vec<(u64, tracing::Span)>,
+}
+
+impl InFlight {
+    fn enter(&self, span: tracing::Span) -> Entered {
+        let mut flights = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        flights.entered += 1;
+        let id = flights.entered;
+        flights.spans.push((id, span));
+        Entered { in_flight: self.clone(), id }
+    }
+
+    /// Writes one line for each invocation that the shutdown interrupts. Returns
+    /// their number.
+    pub(crate) fn log_interrupted(&self) -> usize {
+        let spans: Vec<tracing::Span> = {
+            let flights = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            flights.spans.iter().map(|(_, span)| span.clone()).collect()
+        };
+        for span in &spans {
+            span.in_scope(|| tracing::warn!("shutdown signal received while this invocation is in flight"));
+        }
+        spans.len()
+    }
+}
+
+/// Keeps one invocation in the [`InFlight`] list until it is dropped.
+pub(crate) struct Entered {
+    in_flight: InFlight,
+    id: u64,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let mut flights = self.in_flight.0.lock().unwrap_or_else(PoisonError::into_inner);
+        flights.spans.retain(|(id, _)| *id != self.id);
+    }
+}
 
 pub(crate) fn error_response(status: StatusCode, error: &str, details: Option<String>) -> Response {
     let body = match details {
@@ -29,7 +87,7 @@ pub(crate) fn error_response(status: StatusCode, error: &str, details: Option<St
 
 /// A reply that refuses the request. AgentCore Runtime does not relay it to the
 /// caller, who is sent to the logs. The reason must therefore be in the logs.
-fn refused(status: StatusCode, error: &str, details: Option<String>) -> Response {
+pub(crate) fn refused(status: StatusCode, error: &str, details: Option<String>) -> Response {
     tracing::warn!(error, details, "invocation request refused");
     error_response(status, error, details)
 }
@@ -56,16 +114,22 @@ pub(crate) async fn invocations(
 ) -> Response {
     let started = Instant::now();
     let request_id = headers::request_id(&headers);
-    let span = tracing::info_span!("invocation", %request_id, session_id = tracing::field::Empty);
+    // The span carries the IDs to every line of the invocation. At the level of the
+    // lines that report a failure, a filter such as `RUST_LOG=warn` keeps it.
+    // Both IDs are recorded as text: the log shows them in quotes, with the
+    // characters of a caller escaped.
+    let span = tracing::error_span!("invocation", request_id = request_id.as_str(), session_id = tracing::field::Empty);
+    let entered = state.in_flight.enter(span.clone());
 
     let mut unfinished = Unfinished { span: span.clone(), started, finished: false };
+    let runtime = state.runtime.clone();
     let (response, ctx) = respond(state, &headers, body, request_id).instrument(span.clone()).await;
     unfinished.finished = true;
     // The outcome is logged when the body has been sent, which for a stream is long
     // after this function returns.
     let status = response.status();
     let stream_failed = response.extensions().get::<StreamFailed>().cloned();
-    response.map(|body| ScopedBody::wrap(body, ctx, span, status, started, stream_failed))
+    response.map(|body| runtime.pump(ScopedBody::wrap(body, ctx, span, status, started, stream_failed, entered)))
 }
 
 /// Logs an invocation whose handler was dropped before it returned: the client
@@ -79,7 +143,7 @@ struct Unfinished {
 impl Drop for Unfinished {
     fn drop(&mut self) {
         if !self.finished {
-            let seconds = self.started.elapsed().as_secs_f64();
+            let seconds = seconds_since(self.started);
             self.span.in_scope(|| tracing::warn!(seconds, "invocation dropped before its handler returned"));
         }
     }
@@ -91,7 +155,9 @@ async fn respond(
     body: Result<Bytes, BytesRejection>,
     request_id: String,
 ) -> (Response, Option<RequestContext>) {
-    let header_session = headers::session_id(headers);
+    let Ok(header_session) = headers::session_id(headers) else {
+        return (refused(StatusCode::BAD_REQUEST, SESSION_NOT_UTF8, None), None);
+    };
     if let Some(session_id) = &header_session {
         tracing::Span::current().record("session_id", session_id.as_str());
     }
@@ -106,7 +172,8 @@ async fn respond(
     let body = match body {
         Ok(body) => body,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return (refused(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", None), None);
+            let details = format!("The limit is {} bytes. Builder::body_limit changes it.", state.body_limit);
+            return (refused(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", Some(details)), None);
         }
         Err(rejection) => {
             let details = Some(rejection.body_text());
@@ -140,7 +207,7 @@ async fn respond(
         state.tasks.clone(),
         state.workload_identity_contexts.clone(),
     );
-    let result = context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await;
+    let result = state.runtime.run(context::scope(ctx.clone(), state.handler.call(body, ctx.clone()))).await;
     let response = match result {
         Ok(response) => {
             // Several Accept fields mean the same as one field with a comma-separated list.
@@ -156,14 +223,14 @@ async fn respond(
             );
             error_response(StatusCode::BAD_REQUEST, "Invalid request body format", Some(error.to_string()))
         }
-        Err(HandlerError::Failed(error)) => {
+        Err(HandlerError::Failed(Failure { error, causes })) => {
             // AgentCore Runtime does not relay this reply to the caller, who is sent
             // to the logs instead. The reason must therefore be in the logs.
-            tracing::error!(error, "invocation handler returned an error");
+            tracing::error!(error, causes, "invocation handler returned an error");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, &error, None)
         }
-        Err(HandlerError::Panicked) => {
-            tracing::error!("the invocation handler panicked");
+        Err(HandlerError::Panicked(panic)) => {
+            tracing::error!(panic, "the invocation handler panicked");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal error", None)
         }
     };

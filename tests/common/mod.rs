@@ -81,12 +81,13 @@ impl Server {
         request.send().await.unwrap()
     }
 
-    /// Sends raw bytes on a new connection, closes the write side and returns the reply.
+    /// Sends raw bytes on a new connection and returns the reply. The request must
+    /// ask the server to close the connection: a client that closes its write side
+    /// before the reply has left, and the server drops its request.
     pub async fn raw(&self, request: &[u8]) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(self.base.trim_start_matches("http://")).await.unwrap();
         stream.write_all(request).await.unwrap();
-        stream.shutdown().await.unwrap();
         let mut response = Vec::new();
         timeout(DEADLINE, stream.read_to_end(&mut response)).await.expect("no response").unwrap();
         String::from_utf8_lossy(&response).into_owned()
