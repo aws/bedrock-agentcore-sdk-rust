@@ -121,16 +121,17 @@ test-identity-live:
 test-live:
     EXPECTED_REVISION={{revision}} cargo test --locked --manifest-path integration/Cargo.toml --features live --test live
 
-# Build and test with the minimum Rust version declared in Cargo.toml.
+# Build the library with the minimum Rust version declared in Cargo.toml. The tests
+# and the examples need a newer Rust, because Strands does.
 msrv:
     #!/usr/bin/env bash
     set -euo pipefail
     msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
     rustup toolchain install "$msrv" --profile minimal
-    rustup run "$msrv" cargo test --all-targets --locked
-    rustup run "$msrv" cargo build --all-targets --no-default-features --locked
-    rustup run "$msrv" cargo build --all-targets {{runtime}} --locked
-    rustup run "$msrv" cargo build --all-targets {{identity}} --locked
+    rustup run "$msrv" cargo build --lib --locked
+    rustup run "$msrv" cargo build --lib --no-default-features --locked
+    rustup run "$msrv" cargo build --lib {{runtime}} --locked
+    rustup run "$msrv" cargo build --lib {{identity}} --locked
 
 # Every CI job that needs no cloud access. Needs Docker with arm64 emulation.
 ci-local: secrets build test check msrv coverage-unit coverage-local image test-container
