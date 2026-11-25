@@ -24,12 +24,21 @@ where
     // A budget that cannot be added to the clock has no end.
     let deadline = Instant::now().checked_add(budget);
     loop {
-        let next = Instant::now() + interval;
-        if let Some(deadline) = deadline.filter(|deadline| next > *deadline) {
-            sleep_until(deadline).await;
+        // An interval that cannot be added to the clock ends later than any budget.
+        match (Instant::now().checked_add(interval), deadline) {
+            (Some(next), None) => sleep_until(next).await,
+            (Some(next), Some(deadline)) if next <= deadline => sleep_until(next).await,
+            (_, Some(deadline)) => {
+                sleep_until(deadline).await;
+                break;
+            }
+            // Neither time can be added to the clock, so the wait has no end.
+            (None, None) => std::future::pending().await,
+        }
+        // The task can resume later than the time that it asked for.
+        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
             break;
         }
-        sleep_until(next).await;
         if let Some(token) = fetch().await? {
             return Ok(token);
         }

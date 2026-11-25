@@ -38,19 +38,30 @@ impl fmt::Display for PingStatus {
 /// `None` means the automatic status.
 pub(crate) type PingHandler = Arc<dyn Fn() -> Option<PingStatus> + Send + Sync>;
 
+/// What the last ping reported.
+#[derive(Clone, Copy)]
+struct Last {
+    status: PingStatus,
+    /// The Unix seconds of the last change of the status.
+    changed: u64,
+    /// Whether the status came from the custom handler.
+    custom: bool,
+}
+
 /// The status of the last ping and the time when it last changed.
 #[derive(Clone)]
 pub(crate) struct PingState {
     handler: Option<PingHandler>,
     tasks: AsyncTasks,
-    last: Arc<Mutex<(PingStatus, u64)>>,
+    last: Arc<Mutex<Last>>,
     // Whether the last call of the custom handler panicked.
     panicking: Arc<AtomicBool>,
 }
 
 impl PingState {
     pub(crate) fn new(handler: Option<PingHandler>, tasks: AsyncTasks) -> Self {
-        let last = Arc::new(Mutex::new((PingStatus::Healthy, unix_seconds())));
+        let last = Last { status: PingStatus::Healthy, changed: unix_seconds(), custom: false };
+        let last = Arc::new(Mutex::new(last));
         Self { handler, tasks, last, panicking: Arc::default() }
     }
 
@@ -87,19 +98,20 @@ impl PingState {
 
         let (previous, current) = {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-            let previous = last.0;
+            let previous = last.status;
             if previous != status {
                 // The automatic status changed when the registry changed, which can be
-                // long before this ping. An older registry time belongs to a status
-                // that a custom handler has replaced since.
-                let changed = tasks_changed.filter(|changed| *changed >= last.1).unwrap_or_else(unix_seconds);
-                *last = (status, changed);
+                // long before this ping. After a status of the custom handler the
+                // time is the time of this ping: the service saw that status at the
+                // ping before, which can be later than the change of the registry.
+                last.changed = tasks_changed.filter(|_| !last.custom).unwrap_or_else(unix_seconds);
+                last.status = status;
             }
-            let tasks_changed = tasks_changed.unwrap_or(0);
+            last.custom = tasks_changed.is_none();
             // Work that started and ended between two pings changed the status twice.
             // No ping saw it, and the session was still not idle during that time.
-            last.1 = last.1.max(tasks_changed);
-            (previous, *last)
+            last.changed = last.changed.max(tasks_changed.unwrap_or(0));
+            (previous, (last.status, last.changed))
         };
         // On AgentCore Runtime only the service can call /ping. This line tells a
         // developer why a session was kept. It is written after the lock is released.

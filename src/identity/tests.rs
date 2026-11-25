@@ -587,16 +587,33 @@ mod oauth2 {
         // No request starts after the timeout, and the error arrives with it.
         assert_eq!((seen.seconds(), seen.start.elapsed()), (vec![0, 2, 4, 6], Duration::from_secs(7)));
 
-        // A timeout shorter than the interval ends the wait without another request.
-        let started = Instant::now();
-        let error =
-            request().poll_interval(Duration::from_secs(60)).timeout(Duration::from_secs(1)).send().await.unwrap_err();
-        assert_eq!((error.kind(), started.elapsed()), (ErrorKind::AuthorizationTimedOut, Duration::from_secs(1)));
-        assert_eq!(seen.seconds().len(), 5, "only the first request of this send was made");
+        // A timeout shorter than the interval ends the wait without another request,
+        // also for an interval that cannot be added to the clock.
+        for (interval, requests) in [(Duration::from_secs(60), 5), (Duration::MAX, 6)] {
+            let started = Instant::now();
+            let error = request().poll_interval(interval).timeout(Duration::from_secs(1)).send().await.unwrap_err();
+            assert_eq!((error.kind(), started.elapsed()), (ErrorKind::AuthorizationTimedOut, Duration::from_secs(1)));
+            assert_eq!(seen.seconds().len(), requests, "only the first request of this send was made");
+        }
 
         let error = request().poll_interval(Duration::ZERO).send().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidConfig);
-        assert_eq!(seen.seconds().len(), 5, "a zero interval makes no request");
+        assert_eq!(seen.seconds().len(), 6, "a zero interval makes no request");
+    }
+
+    /// A task can resume later than the time that it asked for.
+    #[tokio::test(start_paused = true)]
+    async fn poll_that_resumes_after_the_budget_starts_no_request() {
+        let calls = std::cell::Cell::new(0);
+        let mut poll = std::pin::pin!(poller::poll(poller::INTERVAL, poller::BUDGET, || {
+            calls.set(calls.get() + 1);
+            async { Ok(Some(AccessToken::new("LATE"))) }
+        }));
+        // The poll waits for its first request, and the clock passes the budget meanwhile.
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(poll.as_mut().poll(cx).is_pending())).await);
+        tokio::time::advance(poller::BUDGET + Duration::from_secs(1)).await;
+        assert_eq!(poll.await.unwrap_err().kind(), ErrorKind::AuthorizationTimedOut);
+        assert_eq!(calls.get(), 0);
     }
 
     #[tokio::test(start_paused = true)]

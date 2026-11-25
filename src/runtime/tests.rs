@@ -1012,7 +1012,19 @@ async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
     let guard = app.1.track("seen when the handler decides nothing");
     assert_eq!(status().await, "HealthyBusy");
     drop(guard);
-    assert_eq!(status().await, "Healthy");
+
+    // The last task has ended. The handler then reports busy at one ping and
+    // nothing at the next. The service saw busy at the first of them, so the idle
+    // time counts from the second, not from the end of the task.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    mode.store(BUSY, Ordering::SeqCst);
+    assert_eq!(status().await, "HealthyBusy");
+    let seen_busy = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    mode.store(AUTOMATIC, Ordering::SeqCst);
+    let idle = app.ping().await;
+    assert_eq!(idle["status"], "Healthy");
+    assert!(idle["time_of_last_update"].as_u64().unwrap() > seen_busy, "{idle} is before the busy ping at {seen_busy}");
 
     // A handler can also return the status itself.
     let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).ping(|| PingStatus::HealthyBusy));
