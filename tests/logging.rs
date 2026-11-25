@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use bedrock_agentcore::{
     ErrorKind, RequestContext,
-    runtime::{BedrockAgentCoreApp, Response},
+    runtime::{BedrockAgentCoreApp, PingStatus, Response},
 };
 use common::*;
 use futures_util::stream;
@@ -29,7 +29,36 @@ impl std::io::Write for LogBuffer {
     }
 }
 
-/// This test runs on one thread, so the thread-default subscriber sees the server's events.
+/// A stream item that cannot be encoded when it is negative.
+struct Item(i32);
+
+impl serde::Serialize for Item {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0 < 0 {
+            return Err(serde::ser::Error::custom("the item cannot be encoded"));
+        }
+        serializer.serialize_i32(self.0)
+    }
+}
+
+/// An error whose text says less than its source, as the errors of the AWS SDK do.
+#[derive(Debug)]
+struct Unavailable(std::io::Error);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the model is unavailable")
+    }
+}
+
+impl std::error::Error for Unavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// The subscriber is the default of the thread of this test only. The server gives
+/// it to its own thread, so the test sees the events of the server too.
 #[tokio::test]
 async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_invocation() {
     let logs = LogBuffer::default();
@@ -66,8 +95,9 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
             let (payload, mut gate) = (payload.clone(), gate.clone());
             async move {
                 match (n, payload.as_str()) {
-                    (0, _) => Some((Ok(n), n + 1)),
+                    (0, _) => Some((Ok(Item(n)), n + 1)),
                     (_, Some("ends")) => None,
+                    (_, Some("bad")) => Some((Ok(Item(-1)), n + 1)),
                     (_, Some("fails")) => Some((Err(BoxError::from("the model stopped")), n + 1)),
                     // Waits until the test has disconnected, then ends.
                     _ => gate.wait_for(|released| *released).await.ok().and(None),
@@ -83,6 +113,7 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
         ("\"ends\"", "invocation completed"),
         // The status is 200 by then. The outcome line must still say that it failed.
         ("\"fails\"", "invocation failed: its stream ended with an error"),
+        ("\"bad\"", "invocation failed: its stream ended with an error"),
         ("\"waits\"", "invocation response dropped before its end"),
     ];
     let mut stream_logs = Vec::new();
@@ -111,8 +142,17 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
         let outcomes = ["invocation completed", "invocation failed", "dropped before its end", "body failed"];
         assert_eq!(outcomes.iter().map(|outcome| log.matches(outcome).count()).sum::<usize>(), 1, "{payload}: {log}");
         assert!(log.contains("session-123"), "{payload}: {log}");
-        // The reason of a stream failure is logged next to its outcome.
-        assert_eq!(log.contains("the model stopped"), *payload == "\"fails\"", "{payload}: {log}");
+        // The cause of a stream failure is on its outcome line, and one failure
+        // writes one ERROR line.
+        let cause = match *payload {
+            "\"fails\"" => Some("the model stopped"),
+            "\"bad\"" => Some("the item cannot be encoded"),
+            _ => None,
+        };
+        for text in ["the model stopped", "the item cannot be encoded"] {
+            assert_eq!(log.contains(text), cause == Some(text), "{payload}: {log}");
+        }
+        assert_eq!(log.matches("ERROR").count(), usize::from(cause.is_some()), "{payload}: {log}");
     }
     logs.0.lock().unwrap().extend_from_slice(first.as_bytes());
 
@@ -122,17 +162,55 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
         assert!(!text.to_lowercase().contains("secret"), "{text}");
     }
     assert!(logs.contains("invocation completed"), "{logs}");
+    // Both IDs are in quotes, so text that a caller puts in an ID stays inside its field.
+    assert!(logs.contains(r#"invocation{request_id="request-456" session_id="session-123"}"#), "{logs}");
 
     // AgentCore Runtime does not relay a failed reply to its caller, who is sent to
-    // the logs. The reason of a handler error must therefore be there.
-    let failing = |_payload: Value| async { Err::<Value, BoxError>("the model is unavailable".into()) };
+    // the logs. The reason of a handler error must therefore be there, with the
+    // sources of the error, and so must the text of a panic.
+    let failing = |payload: Value| async move {
+        if payload == "panic" {
+            panic!("the handler lost its state");
+        }
+        Err::<Value, _>(Unavailable(std::io::Error::other("the key is denied")))
+    };
     let server = Server::start(BedrockAgentCoreApp::builder().invocation(failing)).await;
     let headers = [(SESSION, "session-123"), (REQUEST_ID, "request-789")];
-    assert_eq!(server.invoke(&headers, "{}").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    // The reply holds the text of the error only.
+    let unavailable = serde_json::json!({ "error": "the model is unavailable" });
+    assert_eq!(server.invoke(&headers, "{}").await, (StatusCode::INTERNAL_SERVER_ERROR, unavailable));
+    let headers = [(SESSION, "session-123"), (REQUEST_ID, "request-panic")];
+    assert_eq!(server.invoke(&headers, "\"panic\"").await.0, StatusCode::INTERNAL_SERVER_ERROR);
     server.stop().await;
     let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    let reason = logs.lines().find(|line| line.contains("the model is unavailable")).expect(&logs);
-    assert!(reason.contains("ERROR") && reason.contains("request-789") && reason.contains("session-123"), "{reason}");
+    for (text, cause, request_id) in [
+        ("the model is unavailable", "the key is denied", "request-789"),
+        ("the invocation handler panicked", "the handler lost its state", "request-panic"),
+    ] {
+        let reason = logs.lines().find(|line| line.contains(text)).expect(&logs);
+        assert!(reason.contains("ERROR") && reason.contains(cause), "{reason}");
+        assert!(reason.contains(request_id) && reason.contains("session-123"), "{reason}");
+    }
+
+    // A subscriber that keeps warnings and errors only still gets the IDs with them.
+    {
+        let quiet = LogBuffer::default();
+        let writer = quiet.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _quiet = tracing::subscriber::set_default(subscriber);
+        let server = Server::start(BedrockAgentCoreApp::builder().invocation(failing)).await;
+        let headers = [(SESSION, "session-123"), (REQUEST_ID, "request-quiet")];
+        assert_eq!(server.invoke(&headers, "{}").await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        server.stop().await;
+        let logs = String::from_utf8(quiet.0.lock().unwrap().clone()).unwrap();
+        let reason = logs.lines().find(|line| line.contains("the model is unavailable")).expect(&logs);
+        assert!(reason.contains("request-quiet") && reason.contains("session-123"), "{reason}");
+        assert!(!logs.contains("INFO"), "{logs}");
+    }
 
     // The same holds for a request that the server refuses. (body, what the log must
     // name, what it must not hold)
@@ -142,18 +220,32 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
         count: u64,
     }
     let typed = |_request: Typed| async { Ok::<_, BoxError>("ok") };
-    let server = Server::start(BedrockAgentCoreApp::builder().invocation(typed)).await;
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(typed).body_limit(64)).await;
+    let large = format!(r#"{{"count":1,"pad":"{}"}}"#, "x".repeat(64));
+    let (bad_request, too_large) = (StatusCode::BAD_REQUEST, StatusCode::PAYLOAD_TOO_LARGE);
     let cases = [
         // The session header is logged although the body cannot be parsed.
-        (r#"{"count": "#, "Invalid JSON", "EOF while parsing"),
-        ("{}", "Invalid request body format", "missing field `count`"),
+        (r#"{"count": "#, bad_request, "Invalid JSON", "EOF while parsing"),
+        ("{}", bad_request, "Invalid request body format", "missing field `count`"),
         // Serde quotes the value that has the wrong type. It is payload.
-        (r#"{"count":"SECRET-PAYLOAD"}"#, "Invalid request body format", "does not fit the request type at line 1"),
+        (
+            r#"{"count":"SECRET-PAYLOAD"}"#,
+            bad_request,
+            "Invalid request body format",
+            "does not fit the request type at line 1",
+        ),
+        // The line names the limit and the setting that changes it.
+        (
+            large.as_str(),
+            too_large,
+            "Request body is too large",
+            "The limit is 64 bytes. Builder::body_limit changes it.",
+        ),
     ];
-    for (n, (body, error, details)) in cases.into_iter().enumerate() {
+    for (n, (body, status, error, details)) in cases.into_iter().enumerate() {
         let request_id = format!("request-refused-{n}");
         let headers = [(SESSION, "session-123"), (REQUEST_ID, request_id.as_str())];
-        assert_eq!(server.invoke(&headers, body).await.0, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(server.invoke(&headers, body.to_owned()).await.0, status, "{body}");
         let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<&str> = logs.lines().filter(|line| line.contains(&request_id)).collect();
         let reason = lines.iter().find(|line| line.contains("invocation request refused")).expect(&logs);
@@ -162,25 +254,51 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
     }
     server.stop().await;
 
-    // A handler that the shutdown deadline cancels is logged with the IDs of its invocation.
+    // AgentCore Runtime can end the process before the grace period ends. The work
+    // that a shutdown interrupts is therefore named at the signal: the invocation
+    // with its IDs, and the tracked tasks. A handler that the deadline cancels is
+    // logged with the IDs of its invocation too.
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
-    let stuck = move |_payload: Value| {
-        let _ = entered_tx.send(());
-        std::future::pending::<Result<Value, BoxError>>()
+    let stuck = move |_payload: Value, ctx: RequestContext| {
+        let entered = entered_tx.clone();
+        async move {
+            let _guard = ctx.tasks().track("report");
+            let _ = entered.send(());
+            std::future::pending::<Result<Value, BoxError>>().await
+        }
     };
     let grace = std::time::Duration::from_millis(100);
     let server = Server::start(BedrockAgentCoreApp::builder().invocation(stuck).shutdown_grace(grace)).await;
     let request = client().post(format!("{}/invocations", server.base)).body("{}");
     let reply = tokio::spawn(request.header(SESSION, "session-123").header(REQUEST_ID, "request-000").send());
     entered.recv().await.unwrap();
+    assert_eq!(server.ping().await["status"], "HealthyBusy");
     assert_eq!(server.shut_down().await.0.unwrap_err().kind(), ErrorKind::ShutdownTimeout);
     assert_eq!(reply.await.unwrap().unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
     let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    let dropped = logs.lines().find(|line| line.contains("dropped before its handler returned")).expect(&logs);
-    assert!(
-        dropped.contains("WARN") && dropped.contains("request-000") && dropped.contains("session-123"),
-        "{dropped}"
-    );
+    for text in ["shutdown signal received while this invocation is in flight", "dropped before its handler returned"] {
+        let line = logs.lines().find(|line| line.contains(text)).expect(&logs);
+        assert!(line.contains("WARN") && line.contains("request-000") && line.contains("session-123"), "{line}");
+    }
+    // The servers of this test that were idle at their shutdown wrote the line too.
+    let started = logs.lines().rfind(|line| line.contains("shutdown started")).expect(&logs);
+    assert!(started.contains(r#"invocations=1 active_tasks=1 tasks=["report"]"#), "{started}");
+    let busy = logs.lines().find(|line| line.contains("ping status changed")).expect(&logs);
+    assert!(busy.contains("from=Healthy to=HealthyBusy active_tasks=1"), "{busy}");
+
+    // AgentCore Runtime pings a session every two seconds. A ping handler that
+    // panics is logged when it starts to panic, not for each ping.
+    let panics = || -> PingStatus { panic!("the ping handler has no status") };
+    let echo = |payload: Value| async { Ok::<_, BoxError>(payload) };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(echo).ping(panics)).await;
+    for _ in 0..3 {
+        assert_eq!(server.ping().await["status"], "Healthy");
+    }
+    server.stop().await;
+    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let warned: Vec<&str> = logs.lines().filter(|line| line.contains("the custom ping handler panicked")).collect();
+    assert_eq!(warned.len(), 1, "{logs}");
+    assert!(warned[0].contains("the ping handler has no status"), "{warned:?}");
     #[cfg(feature = "identity")]
     identity::logs_and_replies_hold_no_credential(&buffer).await;
 }
@@ -268,7 +386,7 @@ mod identity {
             (status, &reply),
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &serde_json::json!({ "error": "GetResourceApiKey failed: service error" })
+                &serde_json::json!({ "error": "GetResourceApiKey for provider broken failed: service error (HTTP 200)" })
             )
         );
         server.stop().await;
@@ -277,11 +395,16 @@ mod identity {
         let identity_logs: Vec<&str> = logs.lines().filter(|line| line.contains("request-identity")).collect();
         assert!(identity_logs.iter().any(|line| line.contains("Sensitive Data Redacted")), "{logs}");
         assert!(
-            identity_logs.iter().any(|line| line.contains("ERROR") && line.contains("GetResourceApiKey failed")),
+            identity_logs
+                .iter()
+                .any(|line| line.contains("ERROR") && line.contains("GetResourceApiKey for provider broken failed")),
             "{logs}"
         );
         for text in [seen.as_str().unwrap(), &identity_logs.join("\n")] {
-            assert!(text.contains("GetResourceApiKey failed") && text.contains("ApiKeyBuilder"), "{text}");
+            assert!(
+                text.contains("GetResourceApiKey for provider broken failed") && text.contains("ApiKeyBuilder"),
+                "{text}"
+            );
             assert!(!text.to_lowercase().contains("secret"), "a synthetic credential appeared in Identity output");
         }
         workload_identity_exchange_is_traced_without_its_body().await;

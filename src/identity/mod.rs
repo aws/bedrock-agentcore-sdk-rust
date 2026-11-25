@@ -31,12 +31,38 @@
 //! Inside a handler of the runtime server the second case needs no code. The ambient
 //! context also covers the items of a streamed response. A task started with
 //! `tokio::spawn` does not inherit it: wrap its future in
-//! [`context::scope`](crate::context::scope), or give the operation a token. Outside
+//! [`context::scope`], or give the operation a token. Outside
 //! AgentCore Runtime, for example in local development, give the operation a token.
 //!
 //! An operation without a usable token fails with
 //! [`ErrorKind::MissingWorkloadToken`] before
-//! any request is made.
+//! any request is made. The text of the error names the cause.
+//!
+//! # When an invocation carries a token
+//!
+//! AgentCore Runtime sends a workload access token only when the caller names a
+//! user: a `runtimeUserId` with IAM authorization, which needs the
+//! `bedrock-agentcore:InvokeAgentRuntimeForUser` permission, or a JWT. A call of
+//! `InvokeAgentRuntime` with IAM authorization and no user ID reaches the agent
+//! without a token.
+//!
+//! A local call has no token either. The workload identity of a deployed agent
+//! runtime belongs to the service and gives no token to a caller. Create a workload
+//! identity for local tests once, get a token for it, and send the token in the
+//! `X-Amz-Bedrock-AgentCore-Identity-WAT` header:
+//!
+//! ```text
+//! aws bedrock-agentcore-control create-workload-identity --name my-agent-local
+//! TOKEN=$(aws bedrock-agentcore get-workload-access-token --workload-name my-agent-local \
+//!   --query workloadAccessToken --output text)
+//! curl -s localhost:8080/invocations \
+//!   -H 'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: local-session' \
+//!   -H "X-Amz-Bedrock-AgentCore-Identity-WAT: $TOKEN" \
+//!   -d '{}'
+//! ```
+//!
+//! For a flow that acts for a user, get the token with
+//! `get-workload-access-token-for-user-id`.
 //!
 //! # Calling other AgentCore services for the same user
 //!
@@ -78,7 +104,10 @@ use aws_sdk_bedrockagentcore::{
 };
 use aws_types::SdkConfig;
 
-use crate::{Error, ErrorKind, RequestContext, context::WorkloadAccessToken};
+use crate::{
+    Error, ErrorKind, RequestContext,
+    context::{self, WorkloadAccessToken},
+};
 
 mod api_key;
 mod oauth2;
@@ -89,7 +118,7 @@ mod tests;
 mod workload_identity;
 
 pub use api_key::{ApiKey, ApiKeyBuilder};
-pub use oauth2::{AccessToken, AuthFlow, AuthorizationUrl, Oauth2TokenBuilder};
+pub use oauth2::{AccessToken, AuthFlow, AuthorizationUrl, Oauth2Event, Oauth2TokenBuilder};
 pub use propagation::WatPropagation;
 pub use workload_identity::WorkloadIdentityCredentials;
 
@@ -209,25 +238,47 @@ fn resolve_workload_access_token(
     explicit: Option<WorkloadAccessToken>,
     ctx: Option<&RequestContext>,
 ) -> Result<WorkloadAccessToken, Error> {
-    explicit
-        .or_else(|| ctx.and_then(|ctx| ctx.workload_access_token().cloned()))
-        .filter(|token| !token.expose().is_empty())
-        .ok_or_else(|| {
+    if let Some(token) = explicit {
+        return Some(token).filter(|token| !token.expose().is_empty()).ok_or_else(|| {
             Error::new(
                 ErrorKind::MissingWorkloadToken,
-                "A workload access token is required. Set .workload_access_token(..) to a nonempty token \
-                 or omit the setter to use a token from the request context.",
+                "The token given to .workload_access_token(..) is empty. Give a nonempty token, or remove that \
+                 call to use the token of the request context.",
             )
-        })
+        });
+    }
+    ctx.and_then(|ctx| ctx.workload_access_token().cloned())
+        .filter(|token| !token.expose().is_empty())
+        .ok_or_else(|| context::missing_workload_access_token(ctx.is_some()))
 }
 
-/// The error of a failed call of `operation`.
+/// The name of a credential provider as the API defines it: 1 to 128 letters,
+/// digits, hyphens and underscores.
+fn is_provider_name(name: &str) -> bool {
+    (1..=128).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+/// Refuses a provider name that the service would refuse. The service answers such
+/// a name with an error that does not name the cause, and the call leaves no
+/// CloudTrail event.
+fn check_provider_name(provider: &str) -> Result<(), Error> {
+    if is_provider_name(provider) {
+        return Ok(());
+    }
+    let message = format!(
+        "The credential provider name must have 1 to 128 letters, digits, hyphens and underscores, got {provider:?}"
+    );
+    Err(Error::new(ErrorKind::InvalidConfig, message))
+}
+
+/// The error of a failed call of `operation` for the credential provider `provider`.
 ///
-/// Its text names what the log of an agent needs to tell failures apart: the error
-/// code of the service and the request ID, or how the AWS SDK classifies a failure
-/// that has no code, such as `dispatch failure`. The message of the service and the
-/// response stay in the source, because they can hold more than that.
-fn service_error<E>(operation: &str, error: SdkError<E, HttpResponse>) -> Error
+/// Its text names what the log of an agent needs to tell failures apart: the
+/// provider, the error code of the service, the HTTP status and the request ID, or
+/// how the AWS SDK classifies a failure that has no code, such as `dispatch failure`.
+/// The message of the service and the response stay in the source, because they can
+/// hold more than that.
+fn service_error<E>(operation: &str, provider: &str, error: SdkError<E, HttpResponse>) -> Error
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
@@ -238,13 +289,18 @@ where
                 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.:#".contains(&byte))
         })
     }
-    let mut message = match identifier(error.code()) {
-        Some(code) => format!("{operation} failed: {code}"),
+    let cause = match identifier(error.code()) {
+        Some(code) => code.to_owned(),
         // The `Display` text of an `SdkError` is one of five fixed phrases.
-        None => format!("{operation} failed: {error}"),
+        None => error.to_string(),
     };
-    if let Some(request_id) = identifier(error.request_id()) {
-        message.push_str(&format!(" (request ID: {request_id})"));
+    // The status is a number, so it cannot carry text of the response.
+    let status = error.raw_response().map(|response| format!("HTTP {}", response.status().as_u16()));
+    let request_id = identifier(error.request_id()).map(|request_id| format!("request ID: {request_id}"));
+    let mut message = format!("{operation} for provider {provider} failed: {cause}");
+    let details: Vec<String> = status.into_iter().chain(request_id).collect();
+    if !details.is_empty() {
+        message.push_str(&format!(" ({})", details.join(", ")));
     }
     Error::new(ErrorKind::Service, message).with_source(error)
 }
