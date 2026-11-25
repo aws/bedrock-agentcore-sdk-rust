@@ -73,8 +73,9 @@ fn stop(container: &Container) -> (String, Duration) {
     (docker(&["inspect", "--format", "{{.State.ExitCode}}", &container.0]), took)
 }
 
-/// The agent's grace period is 3 seconds. A stream that is still running then is
-/// ended, and the agent exits by itself with an error instead of being killed.
+/// The agent has the default grace period of 8 seconds. A stream that is still
+/// running then is ended, and the agent exits by itself with an error instead of
+/// being killed.
 #[tokio::test]
 async fn sigterm_during_an_endless_stream_ends_the_agent_at_the_grace_deadline() {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
@@ -90,7 +91,7 @@ async fn sigterm_during_an_endless_stream_ends_the_agent_at_the_grace_deadline()
     let (exit_code, took) = stop(&container);
     let logs = docker(&["logs", &container.0]);
     assert_eq!(exit_code, "1", "{logs}");
-    assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(15), "the stop took {took:?}\n{logs}");
+    assert!(took >= Duration::from_secs(8) && took < Duration::from_secs(15), "the stop took {took:?}\n{logs}");
     assert!(logs.contains("shutdown did not finish within the grace period"), "{logs}");
     // The stream ends for the client: the server closed the connection.
     while let Ok(Some(_)) = stream.chunk().await {}

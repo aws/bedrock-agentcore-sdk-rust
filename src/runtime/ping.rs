@@ -78,10 +78,10 @@ impl PingState {
     /// out how long a session has been idle.
     pub(crate) fn current(&self) -> (PingStatus, u64) {
         let (status, tasks_changed) = match self.custom() {
-            Some(status) => (status, 0),
+            Some(status) => (status, None),
             None => {
                 let (active, changed) = self.tasks.activity();
-                (if active > 0 { PingStatus::HealthyBusy } else { PingStatus::Healthy }, changed)
+                (if active > 0 { PingStatus::HealthyBusy } else { PingStatus::Healthy }, Some(changed))
             }
         };
 
@@ -89,8 +89,13 @@ impl PingState {
             let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             let previous = last.0;
             if previous != status {
-                *last = (status, unix_seconds());
+                // The automatic status changed when the registry changed, which can be
+                // long before this ping. An older registry time belongs to a status
+                // that a custom handler has replaced since.
+                let changed = tasks_changed.filter(|changed| *changed >= last.1).unwrap_or_else(unix_seconds);
+                *last = (status, changed);
             }
+            let tasks_changed = tasks_changed.unwrap_or(0);
             // Work that started and ended between two pings changed the status twice.
             // No ping saw it, and the session was still not idle during that time.
             last.1 = last.1.max(tasks_changed);

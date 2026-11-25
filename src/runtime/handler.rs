@@ -35,10 +35,17 @@ pub(crate) struct Failure {
 impl Failure {
     /// Runs the `Display` of the error and of its sources, which is customer code.
     pub(crate) fn of(error: BoxError) -> Self {
+        // The source of an Identity error of this crate can hold a credential or the
+        // authorization URL. The text of that error has what a log needs, so the
+        // walk ends there, also when an error of the application wraps it.
+        let hides_source = |error: &(dyn std::error::Error + 'static)| {
+            error.downcast_ref::<crate::Error>().is_some_and(crate::Error::hides_source)
+        };
         let mut causes = Vec::new();
         let mut current: &(dyn std::error::Error + 'static) = error.as_ref();
         // The limit ends a chain of sources that is a cycle.
-        while let Some(source) = current.source().filter(|_| causes.len() < 8) {
+        while causes.len() < 8 && !hides_source(current) {
+            let Some(source) = current.source() else { break };
             causes.push(source.to_string());
             current = source;
         }

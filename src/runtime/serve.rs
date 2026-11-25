@@ -91,11 +91,12 @@ impl AppRuntime {
         }
     }
 
-    /// Reads a body that produces its frames over time, such as a stream, where
-    /// `run` runs a future. A body of known size holds its bytes and is returned
-    /// unchanged.
+    /// Reads a body where `run` runs a future. A body of the application can do
+    /// work in each poll, whether it knows its length or not. The returned body has
+    /// the size hint of `body`, so the reply keeps its `Content-Length`.
     pub(crate) fn pump(&self, body: Body) -> Body {
-        let Some(handle) = self.0.get().filter(|_| body.size_hint().exact().is_none()) else { return body };
+        let Some(handle) = self.0.get().filter(|_| !body.is_end_stream()) else { return body };
+        let remaining = body.size_hint();
         let (frames, received) = mpsc::channel(1);
         handle.spawn(async move {
             let mut body = body;
@@ -121,20 +122,39 @@ impl AppRuntime {
                 }
             }
         });
-        Body::new(Pumped(received))
+        Body::new(Pumped { frames: received, remaining })
     }
 }
 
 /// The frames of a body that is read on the runtime of the application. Dropping
 /// it stops the reading and drops the body there.
-struct Pumped(mpsc::Receiver<Result<Frame<Bytes>, axum::Error>>);
+struct Pumped {
+    frames: mpsc::Receiver<Result<Frame<Bytes>, axum::Error>>,
+    /// The size hint of the body, less the data that has passed.
+    remaining: SizeHint,
+}
 
 impl HttpBody for Pumped {
     type Data = Bytes;
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        self.0.poll_recv(cx)
+        let frame = self.frames.poll_recv(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &frame
+            && let Some(data) = frame.data_ref()
+        {
+            let sent = data.len() as u64;
+            let (lower, upper) = (self.remaining.lower(), self.remaining.upper());
+            self.remaining.set_lower(lower.saturating_sub(sent));
+            if let Some(upper) = upper {
+                self.remaining.set_upper(upper.saturating_sub(sent));
+            }
+        }
+        frame
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.remaining
     }
 }
 

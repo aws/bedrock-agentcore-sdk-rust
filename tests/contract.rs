@@ -115,10 +115,32 @@ async fn panic_in_a_streaming_body_cuts_the_reply_of_an_invocation_and_of_a_cust
     server.stop().await;
 }
 
+/// A raw body that knows its length and blocks its thread when it is polled.
+struct BlockingBody(Option<Box<dyn FnOnce() + Send>>);
+
+impl axum::body::HttpBody for BlockingBody {
+    type Data = axum::body::Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, BoxError>>> {
+        std::task::Poll::Ready(self.0.take().map(|block| {
+            block();
+            Ok(http_body::Frame::data("done".into()))
+        }))
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(if self.0.is_some() { 4 } else { 0 })
+    }
+}
+
 /// The server and `GET /ping` have a thread of their own. This runtime has one
-/// worker thread, and the handler or its stream blocks it.
+/// worker thread, and the handler, its stream or its raw body blocks it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn ping_answers_while_a_handler_or_its_stream_blocks_its_thread() {
+async fn ping_answers_while_a_handler_its_stream_or_its_raw_body_blocks_its_thread() {
     const BLOCK: Duration = Duration::from_secs(1);
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let handler = move |payload: Value| {
@@ -134,6 +156,10 @@ async fn ping_answers_while_a_handler_or_its_stream_blocks_its_thread() {
                     Ok::<_, BoxError>("done")
                 });
                 return Ok::<_, BoxError>(Response::stream(item));
+            }
+            if payload == "raw" {
+                let body = axum::body::Body::new(BlockingBody(Some(Box::new(block))));
+                return Ok(Response::from_http(axum::http::Response::new(body)));
             }
             block();
             Ok(Response::json("done"))
@@ -153,7 +179,7 @@ async fn ping_answers_while_a_handler_or_its_stream_blocks_its_thread() {
         response
     };
 
-    for body in ["\"json\"", "\"stream\""] {
+    for body in ["\"json\"", "\"stream\"", "\"raw\""] {
         let invoke = request.clone();
         let invocation = std::thread::spawn(move || invoke("POST /invocations".to_owned(), body));
         entered.recv_timeout(DEADLINE).expect("the handler did not start");
@@ -164,6 +190,8 @@ async fn ping_answers_while_a_handler_or_its_stream_blocks_its_thread() {
         assert!(waited < BLOCK / 2, "{body}: the ping waited {waited:?} for the blocked thread");
         let reply = invocation.join().unwrap();
         assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("done"), "{body}: {reply}");
+        // A body that knows its length keeps it, although the server reads it elsewhere.
+        assert_eq!(reply.contains("content-length: 4\r\n"), body == "\"raw\"", "{body}: {reply}");
     }
     server.stop().await;
 }

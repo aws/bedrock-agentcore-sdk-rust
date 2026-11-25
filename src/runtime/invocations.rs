@@ -6,7 +6,7 @@ use std::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{State, rejection::BytesRejection},
+    extract::{FromRequest, Request, State, rejection::BytesRejection},
     http::{
         HeaderMap, StatusCode,
         header::{ACCEPT, CONTENT_ENCODING},
@@ -107,23 +107,31 @@ pub(crate) async fn not_found() -> Response {
     error_response(StatusCode::NOT_FOUND, "Not found", None)
 }
 
-pub(crate) async fn invocations(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
+pub(crate) async fn invocations(State(state): State<AppState>, request: Request) -> Response {
     let started = Instant::now();
+    let headers = request.headers().clone();
     let request_id = headers::request_id(&headers);
     // The span carries the IDs to every line of the invocation. At the level of the
     // lines that report a failure, a filter such as `RUST_LOG=warn` keeps it.
     // Both IDs are recorded as text: the log shows them in quotes, with the
     // characters of a caller escaped.
     let span = tracing::error_span!("invocation", request_id = request_id.as_str(), session_id = tracing::field::Empty);
+    // The session ID of the header is on every line from here on, also for a
+    // request that is refused or interrupted before its body is parsed.
+    if let Ok(Some(session_id)) = headers::session_id(&headers) {
+        span.record("session_id", session_id.as_str());
+    }
+    // The invocation is in flight from here on. The shutdown names it also while
+    // its body is still arriving.
     let entered = state.in_flight.enter(span.clone());
 
     let mut unfinished = Unfinished { span: span.clone(), started, finished: false };
     let runtime = state.runtime.clone();
-    let (response, ctx) = respond(state, &headers, body, request_id).instrument(span.clone()).await;
+    let respond = async {
+        let body = Bytes::from_request(request, &()).await;
+        respond(state, &headers, body, request_id).await
+    };
+    let (response, ctx) = respond.instrument(span.clone()).await;
     unfinished.finished = true;
     // The outcome is logged when the body has been sent, which for a stream is long
     // after this function returns.
@@ -132,8 +140,9 @@ pub(crate) async fn invocations(
     response.map(|body| runtime.pump(ScopedBody::wrap(body, ctx, span, status, started, stream_failed, entered)))
 }
 
-/// Logs an invocation whose handler was dropped before it returned: the client
-/// disconnected, or the shutdown deadline passed. The line carries the IDs of the span.
+/// Logs an invocation that was dropped before its handler returned, also while its
+/// body was still arriving: the client disconnected, or the shutdown deadline
+/// passed. The line carries the IDs of the span.
 struct Unfinished {
     span: tracing::Span,
     started: Instant,
@@ -158,9 +167,6 @@ async fn respond(
     let Ok(header_session) = headers::session_id(headers) else {
         return (refused(StatusCode::BAD_REQUEST, SESSION_NOT_UTF8, None), None);
     };
-    if let Some(session_id) = &header_session {
-        tracing::Span::current().record("session_id", session_id.as_str());
-    }
     // Every field value and every member of a list must be `identity`.
     let unsupported = headers.get_all(CONTENT_ENCODING).iter().any(|value| {
         let codings = value.to_str().unwrap_or("?").split(',').map(str::trim);

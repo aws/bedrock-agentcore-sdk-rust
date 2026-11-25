@@ -76,7 +76,8 @@ impl From<AuthFlow> for Oauth2FlowType {
 ///    through the session of that user in your application.
 /// 2. Asks for the token again every 5 seconds until it arrives. No new request
 ///    starts after 600 seconds, counted from the end of step 1, and `send` then fails
-///    with [`ErrorKind::AuthorizationTimedOut`]. Change the two times with
+///    with [`ErrorKind::AuthorizationTimedOut`], at once when the next request would
+///    start later than that. Change the two times with
 ///    [`poll_interval`](Self::poll_interval) and [`timeout`](Self::timeout).
 ///
 /// Dropping the future of `send` stops this at any point. The requests that follow the
@@ -292,7 +293,7 @@ impl Oauth2TokenBuilder {
             let urls = urls.clone();
             async move { urls.send(url).await.map_err(|_| "the stream of the request was dropped") }
         });
-        Events { urls: received, token: Some(Box::pin(request.send())) }
+        Events { urls: received, token: Some(Box::pin(request.send())), outcome: None }
     }
 
     /// Requests the token with `GetResourceOauth2Token`.
@@ -376,28 +377,36 @@ pub enum Oauth2Event {
 
 type Sending = Pin<Box<dyn Future<Output = Result<AccessToken, Error>> + Send>>;
 
-/// The stream of [`Oauth2TokenBuilder::into_stream`]. `token` is `None` when its
-/// outcome has been yielded.
+/// The stream of [`Oauth2TokenBuilder::into_stream`].
 struct Events {
     urls: mpsc::Receiver<AuthorizationUrl>,
+    /// The request. `None` when it has completed.
     token: Option<Sending>,
+    /// The outcome of the request, until the stream has yielded it.
+    outcome: Option<Result<AccessToken, Error>>,
 }
 
 impl Stream for Events {
     type Item = Result<Oauth2Event, Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Some(token) = self.token.as_mut() else { return Poll::Ready(None) };
-        // The request is polled first: it puts the URL in the channel. The URL is
-        // then yielded before the outcome of the request.
-        let outcome = token.as_mut().poll(cx);
+        // The request is polled first: it puts the URL in the channel. A request
+        // that completes in the same poll is not polled again: its outcome is kept
+        // until the URL has been yielded.
+        if let Some(token) = self.token.as_mut()
+            && let Poll::Ready(outcome) = token.as_mut().poll(cx)
+        {
+            self.token = None;
+            self.outcome = Some(outcome);
+        }
         if let Ok(url) = self.urls.try_recv() {
             return Poll::Ready(Some(Ok(Oauth2Event::AuthorizationUrl(url))));
         }
-        outcome.map(|outcome| {
-            self.token = None;
-            Some(outcome.map(Oauth2Event::Token))
-        })
+        match self.outcome.take() {
+            Some(outcome) => Poll::Ready(Some(outcome.map(Oauth2Event::Token))),
+            None if self.token.is_some() => Poll::Pending,
+            None => Poll::Ready(None),
+        }
     }
 }
 

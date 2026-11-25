@@ -92,6 +92,13 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
+
+    /// Whether the source must stay out of the log: the source of an Identity error
+    /// can hold a credential or the authorization URL.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn hides_source(&self) -> bool {
+        self.kind.is_identity()
+    }
 }
 
 impl fmt::Debug for Error {

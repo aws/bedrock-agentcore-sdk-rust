@@ -584,7 +584,15 @@ mod oauth2 {
             request().poll_interval(Duration::from_secs(2)).timeout(Duration::from_secs(7)).send().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::AuthorizationTimedOut);
         assert_eq!(error.to_string(), "Polling timed out after 7 seconds. User may not have completed authorization.");
-        assert_eq!(seen.seconds(), [0, 2, 4, 6, 8]);
+        // No request starts after the timeout, and the error arrives with it.
+        assert_eq!((seen.seconds(), seen.start.elapsed()), (vec![0, 2, 4, 6], Duration::from_secs(7)));
+
+        // A timeout shorter than the interval ends the wait without another request.
+        let started = Instant::now();
+        let error =
+            request().poll_interval(Duration::from_secs(60)).timeout(Duration::from_secs(1)).send().await.unwrap_err();
+        assert_eq!((error.kind(), started.elapsed()), (ErrorKind::AuthorizationTimedOut, Duration::from_secs(1)));
+        assert_eq!(seen.seconds().len(), 5, "only the first request of this send was made");
 
         let error = request().poll_interval(Duration::ZERO).send().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidConfig);
@@ -593,9 +601,9 @@ mod oauth2 {
 
     #[tokio::test(start_paused = true)]
     async fn stream_yields_the_url_before_the_outcome_and_then_ends() {
-        let events = |rule: Rule| async move {
-            let stream = wat(identity(&[&rule]).oauth2_token("orders", AuthFlow::UserFederation)).into_stream();
-            let mut stream = std::pin::pin!(stream);
+        let events_within = |rule: Rule, timeout: Duration| async move {
+            let request = wat(identity(&[&rule]).oauth2_token("orders", AuthFlow::UserFederation));
+            let mut stream = std::pin::pin!(request.timeout(timeout).into_stream());
             let mut events = Vec::new();
             while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                 events.push(match event {
@@ -606,6 +614,7 @@ mod oauth2 {
             }
             events
         };
+        let events = |rule: Rule| events_within(rule, Duration::from_secs(600));
         let rule = || mock!(Client::get_resource_oauth2_token).sequence();
         let (url, token) = (format!("url {URL}"), "token TOKEN".to_owned());
 
@@ -616,7 +625,10 @@ mod oauth2 {
         // A failure after the URL is the last item.
         let denied = || HttpResponse::new(403u16.try_into().unwrap(), SdkBody::from("{}"));
         let failed = rule().output(with_url).http_response(denied).build();
-        assert_eq!(events(failed).await, [url, "error Service".to_owned()]);
+        assert_eq!(events(failed).await, [url.clone(), "error Service".to_owned()]);
+        // With a timeout of zero the URL and the outcome are ready in the same poll.
+        let timed_out = events_within(rule().output(with_url).build(), Duration::ZERO).await;
+        assert_eq!(timed_out, [url, "error AuthorizationTimedOut".to_owned()]);
     }
 
     #[tokio::test(start_paused = true)]

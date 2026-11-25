@@ -872,10 +872,15 @@ async fn ping_time_changes_only_when_the_status_changes_or_tracked_work_ran() {
     drop(first);
     assert_eq!(app.ping().await, busy, "one of two tasks is still active");
 
+    // The time of the change to idle is the time when the last task ended, not the
+    // time of the ping that reports it: the service counts the idle time from it.
     drop(second);
+    let ended = now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let idle_again = app.ping().await;
     assert_eq!(idle_again["status"], "Healthy");
     assert!(time(&idle_again) > time(&busy), "the change to idle did not update the time: {idle_again}");
+    assert!(time(&idle_again) <= ended, "the time is the time of the ping, not of the change: {idle_again}");
     assert_eq!(app.ping().await, idle_again);
 
     // Work that starts and ends between two pings is seen by no ping. The session
@@ -885,6 +890,57 @@ async fn ping_time_changes_only_when_the_status_changes_or_tracked_work_ran() {
     let after_short_work = app.ping().await;
     assert_eq!(after_short_work["status"], "Healthy");
     assert!(time(&after_short_work) > time(&idle_again), "short work did not update the time: {after_short_work}");
+}
+
+/// An error of the application whose source is `0`.
+#[derive(Debug)]
+struct Wrapped(crate::Error);
+
+impl std::fmt::Display for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the tool failed")
+    }
+}
+
+impl std::error::Error for Wrapped {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// The source of an Identity error can hold a credential or the authorization URL,
+/// as the error of a function that failed to deliver that URL does.
+#[test]
+fn logged_causes_of_a_handler_error_end_at_an_identity_error() {
+    let error = |kind| crate::Error::new(kind, "the SDK failed").with_source("could not deliver SECRET-URL");
+    let causes = |error: BoxError| super::handler::Failure::of(error).causes;
+    let identity = ErrorKind::AuthorizationCallbackFailed;
+
+    assert_eq!(causes(Box::new(error(identity))), None);
+    // Wrapped by an error of the application: the text of the Identity error is
+    // logged, and its source is not.
+    assert_eq!(causes(Box::new(Wrapped(error(identity)))).as_deref(), Some("the SDK failed"));
+    // The source of any other error is logged.
+    let serve = causes(Box::new(Wrapped(error(ErrorKind::Serve))));
+    assert_eq!(serve.as_deref(), Some("the SDK failed: could not deliver SECRET-URL"));
+}
+
+/// The server reads the body before it calls the handler. The shutdown must name
+/// an invocation that it interrupts during that time.
+#[tokio::test]
+async fn invocation_is_in_flight_while_its_body_is_still_arriving() {
+    let app = BedrockAgentCoreApp::builder().invocation(echo).build().unwrap();
+    let in_flight = app.state.in_flight.clone();
+    let upload = Body::from_stream(stream::pending::<Result<Bytes, BoxError>>());
+    let request = Request::post("/invocations").header(SESSION, "s").body(upload).unwrap();
+    let reply = tokio::spawn(app.standalone_router().oneshot(request));
+    // This runtime has one thread: the request runs until it waits for its body.
+    tokio::task::yield_now().await;
+    assert_eq!(in_flight.log_interrupted(), 1);
+
+    reply.abort();
+    assert!(reply.await.unwrap_err().is_cancelled());
+    assert_eq!(in_flight.log_interrupted(), 0);
 }
 
 /// The handler returns at once. Its work continues and keeps the app busy.

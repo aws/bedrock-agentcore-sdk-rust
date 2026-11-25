@@ -1,6 +1,6 @@
 use std::{future::Future, time::Duration};
 
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep_until};
 
 use super::AccessToken;
 use crate::{Error, ErrorKind};
@@ -12,18 +12,24 @@ pub(super) const BUDGET: Duration = Duration::from_secs(600);
 
 /// Calls `fetch` every `interval` until it returns a token or fails.
 ///
-/// The budget is checked before each wait, as in the TypeScript SDK. A request that
-/// starts within the budget is awaited to its end, so a token can arrive after the
-/// budget has passed. Dropping the returned future stops the wait or the request in
-/// progress.
+/// No request starts after the budget has passed: when the next request would start
+/// later, the wait ends with the budget. A request that starts within the budget is
+/// awaited to its end, so a token can arrive after the budget has passed. Dropping
+/// the returned future stops the wait or the request in progress.
 pub(super) async fn poll<F, Fut>(interval: Duration, budget: Duration, mut fetch: F) -> Result<AccessToken, Error>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<AccessToken>, Error>>,
 {
-    let start = Instant::now();
-    while start.elapsed() < budget {
-        sleep(interval).await;
+    // A budget that cannot be added to the clock has no end.
+    let deadline = Instant::now().checked_add(budget);
+    loop {
+        let next = Instant::now() + interval;
+        if let Some(deadline) = deadline.filter(|deadline| next > *deadline) {
+            sleep_until(deadline).await;
+            break;
+        }
+        sleep_until(next).await;
         if let Some(token) = fetch().await? {
             return Ok(token);
         }

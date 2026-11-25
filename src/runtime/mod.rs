@@ -174,13 +174,13 @@ impl Builder {
     }
 
     /// Sets how long a shutdown waits for requests in flight and tracked background
-    /// tasks. The default is 10 seconds. See [`BedrockAgentCoreApp::run`].
+    /// tasks. The default is 8 seconds. See [`BedrockAgentCoreApp::run`].
     ///
     /// AgentCore Runtime ends the process a short time after it sends SIGTERM: about
-    /// 10 seconds in tests against the service. With a longer grace period the
-    /// process ends first, so the server never cancels the requests in flight, their
-    /// callers get no `503`, and the warnings that name the unfinished work are not
-    /// written.
+    /// 10 seconds in tests against the service. The default leaves the server time
+    /// to cancel the requests in flight, to send their callers the `503` and to
+    /// write the warnings that name the unfinished work. With a grace period of 10
+    /// seconds or more the process ends first, and none of that happens.
     ///
     /// With `Duration::MAX` the shutdown has no deadline and waits until everything
     /// has finished.
@@ -430,7 +430,7 @@ impl BedrockAgentCoreApp {
             bind: None,
             body_limit: DEFAULT_BODY_LIMIT,
             stream_heartbeat: response::DEFAULT_STREAM_HEARTBEAT,
-            shutdown_grace: Duration::from_secs(10),
+            shutdown_grace: Duration::from_secs(8),
             routes: Vec::new(),
             layers: Vec::new(),
             warmup_hook: None,
@@ -460,7 +460,7 @@ impl BedrockAgentCoreApp {
     /// each invocation in flight, with its request ID and session ID, and one line
     /// with the tracked background tasks. Requests in flight, streams and tracked
     /// background tasks ([`crate::tasks`]) then get the grace period to finish
-    /// ([`Builder::shutdown_grace`], 10 seconds by default). The grace period starts
+    /// ([`Builder::shutdown_grace`], 8 seconds by default). The grace period starts
     /// at the signal, not at startup.
     ///
     /// When everything finishes in time, this method returns `Ok`. Otherwise, at the

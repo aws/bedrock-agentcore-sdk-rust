@@ -28,7 +28,7 @@ A handler is an `async fn(Req) -> Result<O, E>` or an `async fn(Req, RequestCont
 
 - `Req` is the JSON body of the request: any type that implements `serde::de::DeserializeOwned`, or `serde_json::Value`.
 - `O` is the reply: any type that implements `serde::Serialize`, or a `runtime::Response` for a status, a stream or a raw HTTP response. A value is sent as JSON unless the `Accept` header of the request asks for text or bytes.
-- `E` is any error that converts into `Box<dyn std::error::Error + Send + Sync>`. An `Err` becomes `500 {"error": "<its text>"}`, and the log has the text and the sources of the error.
+- `E` is any error that converts into `Box<dyn std::error::Error + Send + Sync>`. An `Err` becomes `500 {"error": "<its text>"}`, and the log has the text and the sources of the error. The source of an Identity error of this crate stays out of the log, because it can hold a credential.
 - The handler and its future must be `Send`. Keep shared state in a closure that clones an `Arc`.
 - A handler must not block its thread. Run blocking work with `tokio::task::spawn_blocking`. The server answers `GET /ping` on a thread of its own, so a handler that blocks delays other handlers and not the health check.
 - AgentCore Runtime ends a session that sends no reply data for its idle timeout while `GET /ping` says `Healthy`. An invocation that runs longer must stream its reply or track its work, as the next two sections show.
@@ -68,7 +68,7 @@ async fn handle(job: Job, ctx: RequestContext) -> Result<&'static str, std::conv
 
 ### Shutdown
 
-On SIGTERM the server logs the invocations in flight and the tracked tasks, then waits up to 10 seconds for them. AgentCore Runtime ends the process about 10 seconds after the signal, so a longer grace period has no effect there.
+On SIGTERM the server logs the invocations in flight and the tracked tasks, then waits up to 8 seconds for them. After that it cancels the requests that are still in flight, and their callers get `503`. AgentCore Runtime ends the process about 10 seconds after the signal, so a grace period of 10 seconds or more has no effect there.
 
 ## Build warmup hook
 
