@@ -16,10 +16,9 @@ on:
       changelog:
         description: Optional release notes (defaults to GitHub-generated notes from merged PRs)
         type: string
-  workflow_run:
-    workflows: [CI]
+  push:
     branches: [main]
-    types: [completed]
+    paths: [Cargo.toml, CHANGELOG.md]
 
 permissions:
   contents: read
@@ -89,52 +88,46 @@ jobs:
           gh pr create --base main --head "$branch" --title "Release v$version" --body-file "$RUNNER_TEMP/pr.md"
 
   candidate:
-    if: >-
-      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       branch: ${{ steps.pr.outputs.branch }}
-      commit: ${{ steps.main.outputs.commit }}
     steps:
-      - name: Identify the merged release PR tested by this CI run
+      - name: Identify the release PR merged by this push
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" | jq -r --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" '
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" | jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
             .[] | select(.merged_at and .merge_commit_sha == $sha and .base.ref == "main" and
             .head.repo.full_name == $repo and (.head.ref | test("^release/v[0-9][0-9A-Za-z.-]*$"))) |
             "branch=" + .head.ref' >> "$GITHUB_OUTPUT"
 
-      - name: Fetch the protected main branch
+      - name: Wait for CI on the release commit
         if: steps.pr.outputs.branch != ''
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: refs/heads/main
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Resolve the tested release commit from main's history
-        if: steps.pr.outputs.branch != ''
-        id: main
         env:
-          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Only commits landed on main can supply code to the downstream jobs.
-          commit=$(git rev-list --first-parent HEAD | grep -Fx -- "$TESTED_SHA") || {
-            echo 'The tested release commit is missing from the first-parent history of main.' >&2
-            exit 1
-          }
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          # CI and Release start independently on the same main push.
+          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1"
+          while true; do
+            run=$(gh api "$endpoint" --jq '.workflow_runs[0] // {}')
+            if [[ $(jq -r .status <<< "$run") == completed ]]; then
+              jq -r '.html_url + " concluded with " + .conclusion' <<< "$run"
+              jq -e --arg sha "$GITHUB_SHA" '.head_sha == $sha and .conclusion == "success"' <<< "$run"
+              break
+            fi
+            sleep 30
+          done
 
   verify:
     needs: candidate
-    if: needs.candidate.outputs.commit != ''
+    if: needs.candidate.outputs.branch != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -145,7 +138,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.candidate.outputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Check the release version and required environment reviewers
@@ -168,7 +161,7 @@ jobs:
         run: bash .github/scripts/release-package.sh verify
 
   publish:
-    needs: [candidate, verify]
+    needs: verify
     runs-on: ubuntu-latest
     concurrency: publish-sdk-release
     environment: crates-io
@@ -178,7 +171,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.candidate.outputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Install the verified toolchain
@@ -202,7 +195,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.candidate.outputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Tag the published commit and create the GitHub Release
         env:
