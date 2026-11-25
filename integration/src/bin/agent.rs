@@ -53,6 +53,9 @@ enum Action {
     Producers,
     /// Mark this process, start a tracked background job of `seconds`, reply at once.
     Job,
+    /// Track a task and block the thread for `seconds`. Reply with the number of
+    /// times that this process has done so.
+    Block,
     /// Mark this process and reply with the mark.
     Mark,
     /// Reply with the mark of this process and its background jobs.
@@ -124,6 +127,7 @@ impl Drop for Producer {
 /// carry the same value as the process it replaces.
 static MARK: Mutex<Option<String>> = Mutex::new(None);
 static COMPLETED_JOBS: AtomicUsize = AtomicUsize::new(0);
+static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 
 fn mark() -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
@@ -186,6 +190,13 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
                 COMPLETED_JOBS.fetch_add(1, Ordering::SeqCst);
             }));
             Response::json(json!({ "mark": mark() }))
+        }
+        Action::Block => {
+            let seconds = field("seconds").and_then(Value::as_u64).ok_or("seconds must be a number")?;
+            // The tracked task makes the pings say `HealthyBusy` while the thread is blocked.
+            let _guard = ctx.tasks().track("blocking work");
+            std::thread::sleep(Duration::from_secs(seconds));
+            Response::json(json!({ "blocked": seconds, "runs": BLOCKS.fetch_add(1, Ordering::SeqCst) + 1 }))
         }
         Action::Mark => Response::json(json!({ "mark": mark() })),
         Action::Jobs => Response::json(json!({

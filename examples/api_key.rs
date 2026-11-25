@@ -1,8 +1,9 @@
 //! An agent that gets an API key from AgentCore Identity for each invocation.
 //!
 //! The key belongs to an API key credential provider of AgentCore Identity. Name the
-//! provider in `API_KEY_PROVIDER`. On AgentCore Runtime every invocation carries a
-//! workload access token, and the request for the key uses it without further code.
+//! provider in `API_KEY_PROVIDER`. AgentCore Runtime sends a workload access token
+//! with an invocation whose caller names a user: a `runtimeUserId` with IAM
+//! authorization, or a JWT. The request for the key uses it without further code.
 //!
 //! Run it with `API_KEY_PROVIDER=my-provider cargo run --example api-key`. A local
 //! request has no token unless it sends one, so this one fails with the error for a
@@ -15,7 +16,8 @@
 //! ```
 //!
 //! Add `-H "X-Amz-Bedrock-AgentCore-Identity-WAT: $TOKEN"` with a workload access
-//! token of your workload identity to get a key locally.
+//! token of a workload identity to get a key locally. The documentation of the
+//! `identity` module shows how to create one for local tests.
 
 use aws_config::BehaviorVersion;
 use bedrock_agentcore::{identity::IdentityClient, runtime::BedrockAgentCoreApp};
@@ -24,7 +26,8 @@ use serde_json::{Value, json};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    let provider = std::env::var("API_KEY_PROVIDER")?;
+    let provider = std::env::var("API_KEY_PROVIDER")
+        .map_err(|_| "set API_KEY_PROVIDER to the name of an API key credential provider")?;
 
     // One client for all invocations. It holds no token.
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;

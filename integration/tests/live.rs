@@ -409,6 +409,19 @@ async fn background_job_keeps_its_session_beyond_the_idle_timeout() {
     assert_eq!(after_job, json!({ "mark": job["mark"], "active": 1, "completed": 0 }));
 }
 
+/// The handler blocks its thread for longer than the idle timeout of the fixture
+/// runtime (60 seconds) while it tracks its work. The server answers the pings of
+/// the service on a thread of its own, so the service reads `HealthyBusy`, keeps the
+/// session and relays the reply. With pings that wait for the blocked thread, the
+/// service ended such a session and the caller got an error.
+#[tokio::test]
+async fn handler_that_blocks_its_thread_beyond_the_idle_timeout_gets_its_reply() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let reply = invoke(&client, &new_session(), None, json!({ "action": "block", "seconds": 90 })).await;
+    // One run: the service did not start the invocation again.
+    assert_eq!(reply, json!({ "blocked": 90, "runs": 1 }));
+}
+
 /// StopRuntimeSession ends the process of a session. The next invocation of the
 /// same session starts a new process of the composed agent, which works as before.
 #[tokio::test]

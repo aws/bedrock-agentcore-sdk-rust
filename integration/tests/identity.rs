@@ -73,16 +73,16 @@ async fn service_failures_keep_the_typed_error_as_their_source() {
         .send()
         .await
         .unwrap_err();
-    for error in [unknown_provider, invalid_token] {
-        check_service_error::<GetResourceApiKeyError>("GetResourceApiKey", &error);
+    for (provider, error) in [(&missing, unknown_provider), (&names.api_key_provider, invalid_token)] {
+        check_service_error::<GetResourceApiKeyError>("GetResourceApiKey", provider, &error);
     }
 
     let request = identity.oauth2_token(&missing, AuthFlow::M2m).scopes([SCOPE]).workload_access_token(token);
     let error = request.send().await.unwrap_err();
-    check_service_error::<GetResourceOauth2TokenError>("GetResourceOauth2Token", &error);
+    check_service_error::<GetResourceOauth2TokenError>("GetResourceOauth2Token", &missing, &error);
 }
 
-fn check_service_error<E>(operation: &str, error: &bedrock_agentcore::Error)
+fn check_service_error<E>(operation: &str, provider: &str, error: &bedrock_agentcore::Error)
 where
     E: std::error::Error + ProvideErrorMetadata + RequestId + Send + Sync + 'static,
 {
@@ -91,7 +91,9 @@ where
         error.source().unwrap().downcast_ref::<SdkError<E, HttpResponse>>().expect("expected the typed SDK error");
     let code = source.as_service_error().and_then(ProvideErrorMetadata::code).expect("expected an AWS error code");
     let id = source.request_id().expect("expected an AWS request ID");
-    assert_eq!(error.to_string(), format!("{operation} failed: {code} (request ID: {id})"));
+    let status = source.raw_response().expect("expected the response of the service").status().as_u16();
+    let text = format!("{operation} for provider {provider} failed: {code} (HTTP {status}, request ID: {id})");
+    assert_eq!(error.to_string(), text);
 }
 
 /// The resources that this test creates are recorded first, like the ones of the run.

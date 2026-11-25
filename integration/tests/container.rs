@@ -244,16 +244,17 @@ async fn identity_actions_fail_without_a_token_and_without_credentials() {
     };
     let api_key = json!({ "action": "api_key", "provider": "rustsdk-test-key", "expected": "synthetic" });
     let m2m = json!({ "action": "oauth2_m2m", "provider": "rustsdk-test-m2m", "scopes": ["test/read"] });
-    let missing_token = "A workload access token is required. Set .workload_access_token(..) to a nonempty \
-                         token or omit the setter to use a token from the request context.";
-
     for (action, operation) in [(api_key, "GetResourceApiKey"), (m2m, "GetResourceOauth2Token")] {
         // No token: the action fails before the AWS SDK is used.
-        assert_eq!(invoke(None, action.clone()).await, (500, json!({ "error": missing_token })), "{operation}");
+        let (status, reply) = invoke(None, action.clone()).await;
+        let names_the_cause =
+            reply["error"].as_str().is_some_and(|error| error.contains("the invocation carried none"));
+        assert!(status == 500 && names_the_cause, "{operation}: {status} {reply}");
         // A token and no credentials: the AWS SDK fails before it sends a request.
         let started = Instant::now();
-        let (status, reply) = invoke(Some("SYNTHETIC-WAT"), action).await;
-        let expected = format!("{operation} failed: dispatch failure");
+        let (status, reply) = invoke(Some("SYNTHETIC-WAT"), action.clone()).await;
+        let provider = action["provider"].as_str().unwrap();
+        let expected = format!("{operation} for provider {provider} failed: dispatch failure");
         assert_eq!((status, &reply), (500, &json!({ "error": expected })), "{operation}");
         assert!(started.elapsed() < Duration::from_secs(25), "{operation} took {:?}", started.elapsed());
     }
@@ -262,7 +263,8 @@ async fn identity_actions_fail_without_a_token_and_without_credentials() {
     assert_eq!((status, &reply["has_workload_access_token"]), (200, &json!(true)));
 
     let logs = docker(&["logs", &container.0]);
-    assert!(logs.contains("GetResourceApiKey failed") && !logs.contains("SYNTHETIC-WAT"), "{logs}");
+    let logged = logs.contains("GetResourceApiKey for provider rustsdk-test-key failed");
+    assert!(logged && !logs.contains("SYNTHETIC-WAT"), "{logs}");
     // The image carries the root certificates that the TLS client of the AWS SDK reads.
     let roots = docker(&["cp", &format!("{}:/etc/ssl/certs/ca-certificates.crt", container.0), "-"]);
     assert!(roots.contains("-----BEGIN CERTIFICATE-----"), "no root certificates in the image");
