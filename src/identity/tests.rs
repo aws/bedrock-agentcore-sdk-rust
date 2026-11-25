@@ -13,9 +13,6 @@ use aws_smithy_mocks::{Rule, RuleMode, mock, mock_client};
 use super::*;
 use crate::context::{self, WorkloadAccessToken};
 
-const MISSING_TOKEN: &str = "A workload access token is required. Set .workload_access_token(..) to a nonempty token \
-                             or omit the setter to use a token from the request context.";
-
 fn token(value: &str) -> WorkloadAccessToken {
     WorkloadAccessToken::new(value)
 }
@@ -76,92 +73,33 @@ async fn missing_or_empty_token_fails_before_any_request() {
     let request = || identity.api_key("orders");
     let no_token = RequestContext::builder("session").build();
 
+    // (case, result, the part of the text that names the cause and what removes it)
     let failures = [
-        ("outside a context", request().send().await),
-        ("context without a token", context::scope(no_token, request().send()).await),
-        ("context with an empty token", context::scope(ctx(""), request().send()).await),
+        ("outside a context", request().send().await, "outside a request context, for example in a task started"),
+        (
+            "context without a token",
+            context::scope(no_token, request().send()).await,
+            "the invocation carried none. AgentCore Runtime sends a token only when the caller names a user",
+        ),
+        (
+            "context with an empty token",
+            context::scope(ctx(""), request().send()).await,
+            "A local call must send a token of a workload identity in the X-Amz-Bedrock-AgentCore-Identity-WAT",
+        ),
         // An explicit empty token is not replaced by the ambient one.
         (
             "explicit empty token",
             context::scope(ctx("AMBIENT"), request().workload_access_token(token("")).send()).await,
+            "The token given to .workload_access_token(..) is empty",
         ),
     ];
-    for (case, result) in failures {
+    for (case, result, cause) in failures {
         let error = result.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MissingWorkloadToken, "{case}");
-        assert_eq!(error.to_string(), MISSING_TOKEN, "{case}");
+        assert!(error.to_string().contains(cause), "{case}: {error}");
         assert!(error.source().is_none(), "{case}");
     }
     assert_eq!(rule.num_calls(), 0);
-}
-
-#[tokio::test]
-async fn token_is_read_where_the_request_is_sent_and_not_where_it_was_built() {
-    let (first, second) = (key_rule("orders", "FIRST", "KEY-1"), key_rule("orders", "SECOND", "KEY-2"));
-    let identity = identity(&[&first, &second]);
-
-    let request = context::scope(ctx("FIRST"), async { identity.api_key("orders") }).await;
-    let copy = request.clone();
-    assert_eq!(context::scope(ctx("SECOND"), request.send()).await.unwrap().expose(), "KEY-2");
-    assert_eq!(context::scope(ctx("FIRST"), copy.send()).await.unwrap().expose(), "KEY-1");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_requests_of_one_client_use_the_token_of_their_own_context() {
-    let (first, second) = (key_rule("orders", "FIRST", "KEY-1"), key_rule("orders", "SECOND", "KEY-2"));
-    let identity = identity(&[&first, &second]);
-
-    let tasks: Vec<_> = (0..32)
-        .map(|i| {
-            let (wat, key) = if i % 2 == 0 { ("FIRST", "KEY-1") } else { ("SECOND", "KEY-2") };
-            let identity = identity.clone();
-            tokio::spawn(context::scope(ctx(wat), async move {
-                tokio::task::yield_now().await;
-                assert_eq!(identity.api_key("orders").send().await.unwrap().expose(), key);
-            }))
-        })
-        .collect();
-    for task in tasks {
-        task.await.unwrap();
-    }
-    assert_eq!((first.num_calls(), second.num_calls()), (16, 16));
-}
-
-#[tokio::test]
-async fn spawned_task_needs_a_scope_or_an_explicit_token() {
-    let rule = key_rule("orders", "AMBIENT", "KEY");
-    let identity = identity(&[&rule]);
-    let ambient = ctx("AMBIENT");
-
-    context::scope(ambient.clone(), async {
-        let unscoped = tokio::spawn(identity.api_key("orders").send());
-        assert_eq!(unscoped.await.unwrap().unwrap_err().kind(), ErrorKind::MissingWorkloadToken);
-
-        let scoped = tokio::spawn(context::scope(ambient.clone(), identity.api_key("orders").send()));
-        assert_eq!(scoped.await.unwrap().unwrap().expose(), "KEY");
-
-        let explicit = tokio::spawn(identity.api_key("orders").workload_access_token(token("AMBIENT")).send());
-        assert_eq!(explicit.await.unwrap().unwrap().expose(), "KEY");
-    })
-    .await;
-    assert_eq!(rule.num_calls(), 2);
-}
-
-/// The generated deserializer turns a missing `apiKey` member into an empty string.
-#[tokio::test]
-async fn successful_response_without_an_api_key_is_an_error() {
-    for body in ["{}", r#"{"apiKey":""}"#] {
-        let rule = body_rule(body);
-        let error = identity(&[&rule]).api_key("orders").workload_access_token(token("WAT")).send().await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NoApiKey, "{body}");
-        assert_eq!(error.to_string(), "No API key returned for provider: orders", "{body}");
-        assert!(error.source().is_none(), "{body}");
-        assert_eq!(rule.num_calls(), 1, "{body}");
-    }
-
-    let rule = body_rule(r#"{"apiKey":"KEY"}"#);
-    let key = identity(&[&rule]).api_key("orders").workload_access_token(token("WAT")).send().await.unwrap();
-    assert_eq!(key.expose(), "KEY");
 }
 
 /// Answers every request with an error response of the service.
@@ -177,19 +115,24 @@ fn error_rule(status: u16, error_type: &'static str, request_id: &'static str) -
 
 /// A log line of the text alone tells a denied call from a wrong provider name.
 #[tokio::test]
-async fn failed_call_names_the_error_code_and_the_request_id_and_keeps_the_sdk_error_as_its_source() {
+async fn failed_call_names_the_provider_the_code_the_status_and_the_request_id_and_keeps_its_source() {
     let send = |rule: Rule| async move {
         identity(&[&rule]).api_key("orders").workload_access_token(token("WAT")).send().await.unwrap_err()
     };
 
     let denied = send(error_rule(403, "AccessDeniedException", "request-1")).await;
     assert_eq!(denied.kind(), ErrorKind::Service);
-    assert_eq!(denied.to_string(), "GetResourceApiKey failed: AccessDeniedException (request ID: request-1)");
+    assert_eq!(
+        denied.to_string(),
+        "GetResourceApiKey for provider orders failed: AccessDeniedException (HTTP 403, request ID: request-1)"
+    );
     let source = denied.source().unwrap().downcast_ref::<ApiKeySdkError>().unwrap();
     assert!(source.as_service_error().is_some_and(GetResourceApiKeyError::is_access_denied_exception), "{source}");
 
     let unknown = send(error_rule(404, "ResourceNotFoundException", "request-2")).await;
-    assert_eq!(unknown.to_string(), "GetResourceApiKey failed: ResourceNotFoundException (request ID: request-2)");
+    let text =
+        "GetResourceApiKey for provider orders failed: ResourceNotFoundException (HTTP 404, request ID: request-2)";
+    assert_eq!(unknown.to_string(), text);
 
     // The message of the service stays in the source.
     for error in [&denied, &unknown] {
@@ -197,14 +140,17 @@ async fn failed_call_names_the_error_code_and_the_request_id_and_keeps_the_sdk_e
     }
 
     // Values that are not identifiers are left out, whatever a response puts there.
+    // The status then tells such a reply from another one.
     let odd = send(error_rule(400, "SENTINEL code", "SENTINEL id")).await;
-    assert_eq!(odd.to_string(), "GetResourceApiKey failed: service error");
+    assert_eq!(odd.to_string(), "GetResourceApiKey for provider orders failed: service error (HTTP 400)");
 
     // An error without a code, as a mocked one, has the classification of the AWS SDK.
     let modeled = mock!(Client::get_resource_api_key).then_error(|| {
         GetResourceApiKeyError::AccessDeniedException(AccessDeniedException::builder().message("denied").build())
     });
-    assert_eq!(send(modeled).await.to_string(), "GetResourceApiKey failed: service error");
+    // The mock gives such an error a response with the status 418.
+    let text = "GetResourceApiKey for provider orders failed: service error (HTTP 418)";
+    assert_eq!(send(modeled).await.to_string(), text);
 }
 
 /// The SDK error of a response that cannot be decoded keeps the response body, and
@@ -214,8 +160,9 @@ async fn error_of_an_undecodable_response_does_not_print_the_api_key_in_the_body
     let rule = body_rule(r#"{"apiKey":"SENTINEL-KEY""#);
     let error = identity(&[&rule]).api_key("orders").workload_access_token(token("WAT")).send().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Service);
-    assert_eq!(error.to_string(), "GetResourceApiKey failed: service error");
-    let debug = r#"Error { kind: Service, message: "GetResourceApiKey failed: service error", .. }"#;
+    let text = "GetResourceApiKey for provider orders failed: service error (HTTP 200)";
+    assert_eq!(error.to_string(), text);
+    let debug = format!("Error {{ kind: Service, message: {text:?}, .. }}");
     assert_eq!(format!("{error:?}"), debug);
     assert!(!format!("{error:#?}").contains("SENTINEL"), "{error:#?}");
 
@@ -234,7 +181,7 @@ async fn config_without_a_region_fails_when_the_request_is_sent() {
 
     let error = identity.api_key("orders").workload_access_token(token("WAT")).send().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Service);
-    assert_eq!(error.to_string(), "GetResourceApiKey failed: dispatch failure");
+    assert_eq!(error.to_string(), "GetResourceApiKey for provider orders failed: dispatch failure");
     assert!(error.source().unwrap().is::<ApiKeySdkError>());
 }
 
@@ -265,6 +212,7 @@ mod oauth2 {
     };
     use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
     use aws_smithy_mocks::RuleBuilder;
+    use futures_core::Stream;
     use tokio::time::Instant;
 
     use super::*;
@@ -532,11 +480,179 @@ mod oauth2 {
         assert_eq!(seen.start.elapsed(), Duration::from_secs(700));
     }
 
+    /// The service answers such a name with `NotAuthorizedException`, which does not name
+    /// the cause.
+    #[tokio::test]
+    async fn provider_name_that_the_api_refuses_fails_before_any_request() {
+        let (key, access) =
+            (key_rule("orders", "WAT", "KEY"), mock!(Client::get_resource_oauth2_token).then_output(with_token));
+        let identity = identity(&[&key, &access]);
+        let too_long = "a".repeat(129);
+        for name in ["", "orders api", "orders\n", too_long.as_str()] {
+            let errors = [
+                identity.api_key(name).workload_access_token(token("WAT")).send().await.unwrap_err(),
+                wat(identity.oauth2_token(name, AuthFlow::M2m)).send().await.unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error.kind(), ErrorKind::InvalidConfig, "{name:?}");
+                assert!(error.to_string().ends_with(&format!("got {name:?}")), "{error}");
+            }
+        }
+        assert_eq!((key.num_calls(), access.num_calls()), (0, 0));
+
+        let longest = "a-B_9".repeat(25) + "abc";
+        let request = identity.oauth2_token(&longest, AuthFlow::M2m);
+        assert_eq!((longest.len(), wat(request).send().await.unwrap().expose()), (128, "TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn token_is_read_where_the_request_is_sent_and_not_where_it_was_built() {
+        let (first, second) = (key_rule("orders", "FIRST", "KEY-1"), key_rule("orders", "SECOND", "KEY-2"));
+        let identity = identity(&[&first, &second]);
+
+        let request = context::scope(ctx("FIRST"), async { identity.api_key("orders") }).await;
+        let copy = request.clone();
+        assert_eq!(context::scope(ctx("SECOND"), request.send()).await.unwrap().expose(), "KEY-2");
+        assert_eq!(context::scope(ctx("FIRST"), copy.send()).await.unwrap().expose(), "KEY-1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_requests_of_one_client_use_the_token_of_their_own_context() {
+        let (first, second) = (key_rule("orders", "FIRST", "KEY-1"), key_rule("orders", "SECOND", "KEY-2"));
+        let identity = identity(&[&first, &second]);
+
+        let tasks: Vec<_> = (0..32)
+            .map(|i| {
+                let (wat, key) = if i % 2 == 0 { ("FIRST", "KEY-1") } else { ("SECOND", "KEY-2") };
+                let identity = identity.clone();
+                tokio::spawn(context::scope(ctx(wat), async move {
+                    tokio::task::yield_now().await;
+                    assert_eq!(identity.api_key("orders").send().await.unwrap().expose(), key);
+                }))
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!((first.num_calls(), second.num_calls()), (16, 16));
+    }
+
+    #[tokio::test]
+    async fn spawned_task_needs_a_scope_or_an_explicit_token() {
+        let rule = key_rule("orders", "AMBIENT", "KEY");
+        let identity = identity(&[&rule]);
+        let ambient = ctx("AMBIENT");
+
+        context::scope(ambient.clone(), async {
+            let unscoped = tokio::spawn(identity.api_key("orders").send());
+            assert_eq!(unscoped.await.unwrap().unwrap_err().kind(), ErrorKind::MissingWorkloadToken);
+
+            let scoped = tokio::spawn(context::scope(ambient.clone(), identity.api_key("orders").send()));
+            assert_eq!(scoped.await.unwrap().unwrap().expose(), "KEY");
+
+            let explicit = tokio::spawn(identity.api_key("orders").workload_access_token(token("AMBIENT")).send());
+            assert_eq!(explicit.await.unwrap().unwrap().expose(), "KEY");
+        })
+        .await;
+        assert_eq!(rule.num_calls(), 2);
+    }
+
+    /// The generated deserializer turns a missing `apiKey` member into an empty string.
+    #[tokio::test]
+    async fn successful_response_without_an_api_key_is_an_error() {
+        for body in ["{}", r#"{"apiKey":""}"#] {
+            let rule = body_rule(body);
+            let error =
+                identity(&[&rule]).api_key("orders").workload_access_token(token("WAT")).send().await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NoApiKey, "{body}");
+            assert_eq!(error.to_string(), "No API key returned for provider: orders", "{body}");
+            assert!(error.source().is_none(), "{body}");
+            assert_eq!(rule.num_calls(), 1, "{body}");
+        }
+
+        let rule = body_rule(r#"{"apiKey":"KEY"}"#);
+        let key = identity(&[&rule]).api_key("orders").workload_access_token(token("WAT")).send().await.unwrap();
+        assert_eq!(key.expose(), "KEY");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_interval_and_timeout_replace_the_defaults() {
+        let seen = Seen::new();
+        let rule = seen.rule().sequence().output(with_url).repeatedly().build();
+        let request = || wat(identity(&[&rule]).oauth2_token("orders", AuthFlow::UserFederation));
+        let error =
+            request().poll_interval(Duration::from_secs(2)).timeout(Duration::from_secs(7)).send().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AuthorizationTimedOut);
+        assert_eq!(error.to_string(), "Polling timed out after 7 seconds. User may not have completed authorization.");
+        // No request starts after the timeout, and the error arrives with it.
+        assert_eq!((seen.seconds(), seen.start.elapsed()), (vec![0, 2, 4, 6], Duration::from_secs(7)));
+
+        // A timeout shorter than the interval ends the wait without another request,
+        // also for an interval that cannot be added to the clock.
+        for (interval, requests) in [(Duration::from_secs(60), 5), (Duration::MAX, 6)] {
+            let started = Instant::now();
+            let error = request().poll_interval(interval).timeout(Duration::from_secs(1)).send().await.unwrap_err();
+            assert_eq!((error.kind(), started.elapsed()), (ErrorKind::AuthorizationTimedOut, Duration::from_secs(1)));
+            assert_eq!(seen.seconds().len(), requests, "only the first request of this send was made");
+        }
+
+        let error = request().poll_interval(Duration::ZERO).send().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidConfig);
+        assert_eq!(seen.seconds().len(), 6, "a zero interval makes no request");
+    }
+
+    /// A task can resume later than the time that it asked for.
+    #[tokio::test(start_paused = true)]
+    async fn poll_that_resumes_after_the_budget_starts_no_request() {
+        let calls = std::cell::Cell::new(0);
+        let mut poll = std::pin::pin!(poller::poll(poller::INTERVAL, poller::BUDGET, || {
+            calls.set(calls.get() + 1);
+            async { Ok(Some(AccessToken::new("LATE"))) }
+        }));
+        // The poll waits for its first request, and the clock passes the budget meanwhile.
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(poll.as_mut().poll(cx).is_pending())).await);
+        tokio::time::advance(poller::BUDGET + Duration::from_secs(1)).await;
+        assert_eq!(poll.await.unwrap_err().kind(), ErrorKind::AuthorizationTimedOut);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_yields_the_url_before_the_outcome_and_then_ends() {
+        let events_within = |rule: Rule, timeout: Duration| async move {
+            let request = wat(identity(&[&rule]).oauth2_token("orders", AuthFlow::UserFederation));
+            let mut stream = std::pin::pin!(request.timeout(timeout).into_stream());
+            let mut events = Vec::new();
+            while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                events.push(match event {
+                    Ok(Oauth2Event::AuthorizationUrl(url)) => format!("url {}", url.expose()),
+                    Ok(Oauth2Event::Token(token)) => format!("token {}", token.expose()),
+                    Err(error) => format!("error {:?}", error.kind()),
+                });
+            }
+            events
+        };
+        let events = |rule: Rule| events_within(rule, Duration::from_secs(600));
+        let rule = || mock!(Client::get_resource_oauth2_token).sequence();
+        let (url, token) = (format!("url {URL}"), "token TOKEN".to_owned());
+
+        let consent = rule().output(with_url).output(with_token).build();
+        assert_eq!(events(consent).await, [url.clone(), token.clone()]);
+        // A token in the first response is the only item.
+        assert_eq!(events(rule().output(with_token).build()).await, [token]);
+        // A failure after the URL is the last item.
+        let denied = || HttpResponse::new(403u16.try_into().unwrap(), SdkBody::from("{}"));
+        let failed = rule().output(with_url).http_response(denied).build();
+        assert_eq!(events(failed).await, [url.clone(), "error Service".to_owned()]);
+        // With a timeout of zero the URL and the outcome are ready in the same poll.
+        let timed_out = events_within(rule().output(with_url).build(), Duration::ZERO).await;
+        assert_eq!(timed_out, [url, "error AuthorizationTimedOut".to_owned()]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn request_started_within_the_budget_may_finish_after_it() {
         let start = Instant::now();
         let mut calls = 0;
-        let access = poller::poll(|| {
+        let access = poller::poll(poller::INTERVAL, poller::BUDGET, || {
             calls += 1;
             let last = calls == 120;
             async move {
@@ -611,7 +727,7 @@ mod oauth2 {
             let error =
                 wat(identity(&[&rule]).oauth2_token("orders", AuthFlow::UserFederation)).send().await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Service);
-            let text = "GetResourceOauth2Token failed: AccessDeniedException (request ID: request-1)";
+            let text = "GetResourceOauth2Token for provider orders failed: AccessDeniedException (HTTP 403, request ID: request-1)";
             assert_eq!(error.to_string(), text);
             assert!(!format!("{error:?} {error:#?}").contains("SENTINEL"));
             let source = error.source().unwrap().downcast_ref::<Oauth2SdkError>().unwrap();
@@ -636,7 +752,9 @@ mod oauth2 {
         let error =
             wat(IdentityClient::from_client(client).oauth2_token("orders", AuthFlow::M2m)).send().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Service);
-        assert_eq!(error.to_string(), "GetResourceOauth2Token failed: ThrottlingException (request ID: request-3)");
+        let text =
+            "GetResourceOauth2Token for provider orders failed: ThrottlingException (HTTP 429, request ID: request-3)";
+        assert_eq!(error.to_string(), text);
         let source = error.source().unwrap().downcast_ref::<Oauth2SdkError>().unwrap();
         assert!(source.as_service_error().is_some_and(GetResourceOauth2TokenError::is_throttling_exception));
         assert_eq!(rule.num_calls(), 3);

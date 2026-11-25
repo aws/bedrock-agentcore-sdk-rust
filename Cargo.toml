@@ -23,6 +23,7 @@ identity = [
     "dep:aws-smithy-types",
     "dep:aws-types",
     "dep:bytes",
+    "dep:futures-core",
     "dep:http-body-util",
     "dep:serde_json",
     "dep:sha2",

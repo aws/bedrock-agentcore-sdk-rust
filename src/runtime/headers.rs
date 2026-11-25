@@ -27,8 +27,15 @@ pub(crate) fn request_id(headers: &HeaderMap) -> String {
     text(headers, REQUEST_ID).unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
-pub(crate) fn session_id(headers: &HeaderMap) -> Option<String> {
-    text(headers, SESSION_ID)
+/// The session header has a value that is not UTF-8.
+pub(crate) struct NotUtf8;
+
+/// The session ID of the header, when it is not empty. The API sets no pattern for
+/// a session ID, and AgentCore Runtime passes its bytes on, so it can hold
+/// characters outside ASCII.
+pub(crate) fn session_id(headers: &HeaderMap) -> Result<Option<String>, NotUtf8> {
+    let Some(value) = headers.get(SESSION_ID).filter(|value| !value.is_empty()) else { return Ok(None) };
+    std::str::from_utf8(value.as_bytes()).map(|id| Some(id.to_owned())).map_err(|_| NotUtf8)
 }
 
 fn is_forwarded(name: &HeaderName) -> bool {
@@ -56,6 +63,10 @@ pub(crate) fn context(
     // The session keeps the context from here on, also when this invocation makes no AWS call.
     if let Some(context) = text(headers, WORKLOAD_IDENTITY_CONTEXT) {
         builder = builder.workload_identity_context(context);
+    }
+    // The encrypted workload identity context is for the credentials provider only.
+    for (name, value) in headers.iter().filter(|(name, _)| *name != WORKLOAD_IDENTITY_CONTEXT) {
+        builder = builder.request_header(name.clone(), value.clone());
     }
     for name in headers.keys().filter(|name| is_forwarded(name)) {
         // Empty values are dropped. Repeated values become one value, as in the TypeScript SDK.

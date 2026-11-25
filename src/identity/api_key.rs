@@ -2,7 +2,7 @@ use std::fmt;
 
 use aws_sdk_bedrockagentcore::Client;
 
-use super::{resolve_workload_access_token, secret, service_error};
+use super::{check_provider_name, resolve_workload_access_token, secret, service_error};
 use crate::{
     Error, ErrorKind,
     context::{self, WorkloadAccessToken},
@@ -45,14 +45,17 @@ impl ApiKeyBuilder {
     ///
     /// # Errors
     ///
+    /// - [`ErrorKind::InvalidConfig`] when the provider name is not 1 to 128 letters,
+    ///   digits, hyphens and underscores. No request is made.
     /// - [`ErrorKind::MissingWorkloadToken`] when there is no nonempty token. No
     ///   request is made.
-    /// - [`ErrorKind::Service`] when the call fails. Its text has the error code of
-    ///   the service and the request ID, and its source is the `SdkError` of the
-    ///   generated operation.
+    /// - [`ErrorKind::Service`] when the call fails. Its text has the provider, the
+    ///   error code of the service, the HTTP status and the request ID, and its
+    ///   source is the `SdkError` of the generated operation.
     /// - [`ErrorKind::NoApiKey`] when the call succeeds without an API key.
     pub async fn send(self) -> Result<ApiKey, Error> {
         let Self { client, provider, workload_access_token } = self;
+        check_provider_name(&provider)?;
         let token = resolve_workload_access_token(workload_access_token, context::current().as_ref())?;
         let output = client
             .get_resource_api_key()
@@ -60,7 +63,7 @@ impl ApiKeyBuilder {
             .workload_identity_token(token.expose())
             .send()
             .await
-            .map_err(|error| service_error("GetResourceApiKey", error))?;
+            .map_err(|error| service_error("GetResourceApiKey", &provider, error))?;
         if output.api_key.is_empty() {
             return Err(Error::new(ErrorKind::NoApiKey, format!("No API key returned for provider: {provider}")));
         }

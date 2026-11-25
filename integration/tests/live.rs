@@ -409,6 +409,36 @@ async fn background_job_keeps_its_session_beyond_the_idle_timeout() {
     assert_eq!(after_job, json!({ "mark": job["mark"], "active": 1, "completed": 0 }));
 }
 
+/// The handler blocks its thread for longer than the idle timeout of the fixture
+/// runtime (60 seconds) while it tracks its work. The server answers the pings of
+/// the service on a thread of its own, so the service reads `HealthyBusy`, keeps the
+/// session and relays the reply. With pings that wait for the blocked thread, the
+/// service ended such a session and the caller got an error.
+#[tokio::test]
+async fn handler_that_blocks_its_thread_beyond_the_idle_timeout_gets_its_reply() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let reply = invoke(&client, &new_session(), None, json!({ "action": "block", "seconds": 90 })).await;
+    // One run: the service did not start the invocation again.
+    assert_eq!(reply, json!({ "blocked": 90, "runs": 1 }));
+}
+
+/// An invocation that sends no reply data and tracks no work is idle for the
+/// service. After the idle timeout of the fixture runtime (60 seconds) the service
+/// sends SIGTERM and ends the process about 10 seconds later. The agent has the
+/// default grace period, which must end before that: the server then cancels the
+/// invocation and its caller gets the `503`.
+#[tokio::test]
+async fn invocation_that_the_service_ends_gets_the_503_of_the_shutdown_deadline() {
+    let client = Client::new(&aws_config::load_from_env().await);
+    let payload = json!({ "action": "wait", "seconds": IDLE_WAIT_SECONDS });
+    let started = Instant::now();
+    let error = call(&client, &new_session(), "application/json", None, payload).await.expect_err("expected an error");
+    let (took, service_error) = (started.elapsed(), error.into_service_error());
+    assert!(service_error.is_runtime_client_error(), "{service_error:?}");
+    assert!(service_error.to_string().contains("(503)"), "after {took:?}: {service_error}");
+    assert!(took < Duration::from_secs(IDLE_WAIT_SECONDS), "the reply took {took:?}, as long as the handler");
+}
+
 /// StopRuntimeSession ends the process of a session. The next invocation of the
 /// same session starts a new process of the composed agent, which works as before.
 #[tokio::test]

@@ -28,6 +28,7 @@ const REQUEST_ID: &str = "x-amzn-bedrock-agentcore-runtime-request-id";
 const WAT: &str = "x-amz-bedrock-agentcore-identity-wat";
 const LEGACY_WAT: &str = "workloadaccesstoken";
 const CUSTOM: &str = "x-amzn-bedrock-agentcore-runtime-custom-tenant";
+const IDENTITY_CONTEXT: &str = "x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context";
 const MISSING_SESSION: &str =
     "Missing sessionId. Provide via x-amzn-bedrock-agentcore-runtime-session-id header or request body.";
 
@@ -145,6 +146,8 @@ async fn session_and_request_id_reach_the_handler() {
         (Some(""), body_only, "from-body"),
         // The value is used as given. The server does not trim it or check its length.
         (None, r#"{"sessionId":" "}"#, " "),
+        // The API sets no pattern for a session ID.
+        (Some("caf\u{e9}-\u{2713}"), body_only, "caf\u{e9}-\u{2713}"),
     ];
     for (header, body, session) in cases {
         let mut headers = vec![(REQUEST_ID, "req-1")];
@@ -189,8 +192,8 @@ async fn rejections_follow_the_documented_order() {
         (&[], r#"["sessionId"]"#, StatusCode::BAD_REQUEST, MISSING_SESSION, false),
         (&session, r#"{"wrong":"shape"}"#, StatusCode::BAD_REQUEST, "Invalid request body format", true),
         (&session, r#"{"prompt":"fail"}"#, StatusCode::INTERNAL_SERVER_ERROR, "the model is unavailable", false),
-        (&session, &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", false),
-        (&[], &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", false),
+        (&session, &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", true),
+        (&[], &over_limit, StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large", true),
     ];
     for (headers, body, status, error, has_details) in cases {
         let (actual, reply) = app.invoke(headers, body.to_owned()).await;
@@ -240,9 +243,21 @@ async fn context_holds_identity_fields_and_only_allowlisted_headers() {
         ("x-amzn-trace-id", "no"),
         ("cookie", "no"),
         ("x-custom", "no"),
+        (IDENTITY_CONTEXT, "no"),
     ];
     let (_, reply) = app.invoke(&headers, "{}").await;
     assert_eq!(reply["headers"], json!({ "authorization": "Bearer abc", CUSTOM: "a, b" }));
+    // A header that the allowlist of the agent runtime lets through is readable,
+    // and it is not among the headers to forward.
+    let names = |_payload: Value, ctx: RequestContext| async move {
+        Ok::<_, BoxError>(ctx.request_headers().keys().map(|name| name.to_string()).collect::<Vec<_>>())
+    };
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(names));
+    let (_, received) = app.invoke(&headers, "{}").await;
+    let received = received.as_array().unwrap();
+    let names = [SESSION, "authorization", CUSTOM, "x-amzn-trace-id", "cookie", "x-custom"];
+    assert!(names.iter().all(|name| received.contains(&json!(name))), "{received:?}");
+    assert!(!received.contains(&json!(IDENTITY_CONTEXT)), "{received:?}");
 }
 
 /// Two invocations are inside their handlers at the same time, on one app or on two.
@@ -304,6 +319,9 @@ async fn replies(command: Command) -> Result<Response, BoxError> {
         "no-content" => {
             Response::from_http(axum::http::Response::builder().status(StatusCode::NO_CONTENT).body(().into())?)
         }
+        // HTTP allows no body for these two statuses.
+        "no-content-value" => Response::with_status(StatusCode::NO_CONTENT, json!({ "not": "sent" })),
+        "not-modified-value" => Response::with_status(StatusCode::NOT_MODIFIED, "not sent"),
         "big" => Response::json(command.big),
         "panic" => panic!("SECRET panic detail"),
         other => return Err(format!("unknown reply {other}").into()),
@@ -319,7 +337,7 @@ async fn replies_are_encoded_by_accept_and_raw_responses_are_not() {
     let string_json = r#""line 1\n\"quoted\"""#.as_bytes();
     // (reply, Accept, status, content type, body)
     type Case<'a> = (&'a str, Option<&'a str>, u16, &'a str, &'a [u8]);
-    let cases: [Case; 14] = [
+    let cases: [Case; 16] = [
         ("string", None, 200, JSON, string_json),
         ("string", Some("text/plain"), 200, TEXT, b"line 1\n\"quoted\""),
         ("string", Some("application/octet-stream"), 200, BINARY, string_json),
@@ -334,6 +352,8 @@ async fn replies_are_encoded_by_accept_and_raw_responses_are_not() {
         ("raw", Some("text/plain"), 202, "application/x-custom", &[0, 159, 255]),
         ("raw", None, 202, "application/x-custom", &[0, 159, 255]),
         ("no-content", Some("application/json"), 204, "", b""),
+        ("no-content-value", None, 204, "", b""),
+        ("not-modified-value", Some("text/plain"), 304, "", b""),
     ];
     for (reply, accept, status, content_type, body) in cases {
         let mut headers = vec![(SESSION, "s")];
@@ -705,6 +725,32 @@ async fn quiet_stream_gets_heartbeat_comments_and_an_empty_stream_just_ends() {
         |_payload: Value| async { Ok::<_, BoxError>(Response::stream(stream::empty::<Result<Value, BoxError>>())) };
     let app = App::new(BedrockAgentCoreApp::builder().invocation(empty));
     assert_eq!(next_event(&mut app.stream("s").await).await, None);
+
+    // The longest interval cannot be added to the clock. The stream still sends its item.
+    let (sender, handler) = channel_handler::<Value>();
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(handler).stream_heartbeat(Duration::MAX));
+    let mut frames = app.stream("s").await;
+    sender.send(Ok(json!(1))).unwrap();
+    assert_eq!(next_event(&mut frames).await.as_deref(), Some("data: 1\n\n"));
+}
+
+/// A stream that a route of the app returns uses the heartbeat of the app, with or
+/// without the session header.
+#[tokio::test]
+async fn stream_from_a_customer_route_uses_the_heartbeat_of_the_app() {
+    let quiet = || async { Response::stream(stream::pending::<Result<Value, BoxError>>()) };
+    let builder = BedrockAgentCoreApp::builder()
+        .invocation(echo)
+        .routes(Router::new().route("/quiet", get(quiet)))
+        .stream_heartbeat(Duration::from_millis(20));
+    let app = App::new(builder);
+    let headers: [&[(&str, &str)]; 2] = [&[], &[(SESSION, "s")]];
+    for headers in headers {
+        let response = app.send("GET", "/quiet", headers, Body::empty()).await;
+        let mut frames: Frames = Box::pin(response.into_body().into_data_stream());
+        // The default interval is 30 seconds, longer than `next_event` waits.
+        assert_eq!(next_event(&mut frames).await.as_deref(), Some(":\n\n"));
+    }
 }
 
 /// Two streams are read in turns. Each item reports the session that is ambient while
@@ -826,10 +872,15 @@ async fn ping_time_changes_only_when_the_status_changes_or_tracked_work_ran() {
     drop(first);
     assert_eq!(app.ping().await, busy, "one of two tasks is still active");
 
+    // The time of the change to idle is the time when the last task ended, not the
+    // time of the ping that reports it: the service counts the idle time from it.
     drop(second);
+    let ended = now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
     let idle_again = app.ping().await;
     assert_eq!(idle_again["status"], "Healthy");
     assert!(time(&idle_again) > time(&busy), "the change to idle did not update the time: {idle_again}");
+    assert!(time(&idle_again) <= ended, "the time is the time of the ping, not of the change: {idle_again}");
     assert_eq!(app.ping().await, idle_again);
 
     // Work that starts and ends between two pings is seen by no ping. The session
@@ -839,6 +890,57 @@ async fn ping_time_changes_only_when_the_status_changes_or_tracked_work_ran() {
     let after_short_work = app.ping().await;
     assert_eq!(after_short_work["status"], "Healthy");
     assert!(time(&after_short_work) > time(&idle_again), "short work did not update the time: {after_short_work}");
+}
+
+/// An error of the application whose source is `0`.
+#[derive(Debug)]
+struct Wrapped(crate::Error);
+
+impl std::fmt::Display for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the tool failed")
+    }
+}
+
+impl std::error::Error for Wrapped {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// The source of an Identity error can hold a credential or the authorization URL,
+/// as the error of a function that failed to deliver that URL does.
+#[test]
+fn logged_causes_of_a_handler_error_end_at_an_identity_error() {
+    let error = |kind| crate::Error::new(kind, "the SDK failed").with_source("could not deliver SECRET-URL");
+    let causes = |error: BoxError| super::handler::Failure::of(error).causes;
+    let identity = ErrorKind::AuthorizationCallbackFailed;
+
+    assert_eq!(causes(Box::new(error(identity))), None);
+    // Wrapped by an error of the application: the text of the Identity error is
+    // logged, and its source is not.
+    assert_eq!(causes(Box::new(Wrapped(error(identity)))).as_deref(), Some("the SDK failed"));
+    // The source of any other error is logged.
+    let serve = causes(Box::new(Wrapped(error(ErrorKind::Serve))));
+    assert_eq!(serve.as_deref(), Some("the SDK failed: could not deliver SECRET-URL"));
+}
+
+/// The server reads the body before it calls the handler. The shutdown must name
+/// an invocation that it interrupts during that time.
+#[tokio::test]
+async fn invocation_is_in_flight_while_its_body_is_still_arriving() {
+    let app = BedrockAgentCoreApp::builder().invocation(echo).build().unwrap();
+    let in_flight = app.state.in_flight.clone();
+    let upload = Body::from_stream(stream::pending::<Result<Bytes, BoxError>>());
+    let request = Request::post("/invocations").header(SESSION, "s").body(upload).unwrap();
+    let reply = tokio::spawn(app.standalone_router().oneshot(request));
+    // This runtime has one thread: the request runs until it waits for its body.
+    tokio::task::yield_now().await;
+    assert_eq!(in_flight.log_interrupted(), 1);
+
+    reply.abort();
+    assert!(reply.await.unwrap_err().is_cancelled());
+    assert_eq!(in_flight.log_interrupted(), 0);
 }
 
 /// The handler returns at once. Its work continues and keeps the app busy.
@@ -878,12 +980,14 @@ async fn work_tracked_through_the_context_keeps_the_app_busy_after_the_reply() {
 async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
     const BUSY: u8 = 1;
     const PANIC: u8 = 2;
+    const AUTOMATIC: u8 = 3;
     let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let read = mode.clone();
     let custom = move || match read.load(Ordering::SeqCst) {
-        BUSY => PingStatus::HealthyBusy,
+        BUSY => Some(PingStatus::HealthyBusy),
         PANIC => panic!("the custom ping handler failed"),
-        _ => PingStatus::Healthy,
+        AUTOMATIC => None,
+        _ => Some(PingStatus::Healthy),
     };
     let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).ping(custom));
     let status = || async { app.ping().await["status"].as_str().unwrap().to_owned() };
@@ -902,6 +1006,29 @@ async fn custom_ping_handler_overrides_tasks_and_a_panic_falls_back_to_them() {
     assert_eq!(app.ping().await, busy, "the fallback status is busy too, so the time stays");
     drop(guard);
     assert_eq!(status().await, "Healthy");
+
+    // A handler that returns `None` leaves the status to the task registry.
+    mode.store(AUTOMATIC, Ordering::SeqCst);
+    let guard = app.1.track("seen when the handler decides nothing");
+    assert_eq!(status().await, "HealthyBusy");
+    drop(guard);
+
+    // The last task has ended. The handler then reports busy at one ping and
+    // nothing at the next. The service saw busy at the first of them, so the idle
+    // time counts from the second, not from the end of the task.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    mode.store(BUSY, Ordering::SeqCst);
+    assert_eq!(status().await, "HealthyBusy");
+    let seen_busy = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    mode.store(AUTOMATIC, Ordering::SeqCst);
+    let idle = app.ping().await;
+    assert_eq!(idle["status"], "Healthy");
+    assert!(idle["time_of_last_update"].as_u64().unwrap() > seen_busy, "{idle} is before the busy ping at {seen_busy}");
+
+    // A handler can also return the status itself.
+    let app = App::new(BedrockAgentCoreApp::builder().invocation(echo).ping(|| PingStatus::HealthyBusy));
+    assert_eq!(app.ping().await["status"], "HealthyBusy");
 }
 
 #[derive(Clone)]

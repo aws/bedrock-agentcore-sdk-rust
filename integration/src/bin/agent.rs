@@ -53,6 +53,12 @@ enum Action {
     Producers,
     /// Mark this process, start a tracked background job of `seconds`, reply at once.
     Job,
+    /// Track a task and block the thread for `seconds`. Reply with the number of
+    /// times that this process has done so.
+    Block,
+    /// Wait `seconds` without blocking the thread and without tracking the work,
+    /// then reply.
+    Wait,
     /// Mark this process and reply with the mark.
     Mark,
     /// Reply with the mark of this process and its background jobs.
@@ -124,6 +130,7 @@ impl Drop for Producer {
 /// carry the same value as the process it replaces.
 static MARK: Mutex<Option<String>> = Mutex::new(None);
 static COMPLETED_JOBS: AtomicUsize = AtomicUsize::new(0);
+static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 
 fn mark() -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
@@ -186,6 +193,18 @@ async fn handle(request: Request, ctx: RequestContext) -> Result<Response, BoxEr
                 COMPLETED_JOBS.fetch_add(1, Ordering::SeqCst);
             }));
             Response::json(json!({ "mark": mark() }))
+        }
+        Action::Block => {
+            let seconds = field("seconds").and_then(Value::as_u64).ok_or("seconds must be a number")?;
+            // The tracked task makes the pings say `HealthyBusy` while the thread is blocked.
+            let _guard = ctx.tasks().track("blocking work");
+            std::thread::sleep(Duration::from_secs(seconds));
+            Response::json(json!({ "blocked": seconds, "runs": BLOCKS.fetch_add(1, Ordering::SeqCst) + 1 }))
+        }
+        Action::Wait => {
+            let seconds = field("seconds").and_then(Value::as_u64).ok_or("seconds must be a number")?;
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            Response::json(json!({ "waited": seconds }))
         }
         Action::Mark => Response::json(json!({ "mark": mark() })),
         Action::Jobs => Response::json(json!({
@@ -255,9 +274,10 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
     IDENTITY.get_or_init(|| IdentityClient::new(&aws));
     // The app is composed: it has a route of its own next to the routes of the SDK.
     let routes = Router::new().route("/version", get(version));
-    // The defaults are a 1 MiB body limit, a 30 second heartbeat and a 30 second
-    // shutdown grace period. The tests send a larger payload, wait for a heartbeat
-    // and wait for a shutdown that reaches its deadline.
+    // The defaults are a 1 MiB body limit and a 30 second heartbeat. The tests send
+    // a larger payload and wait for a heartbeat. The shutdown grace period is the
+    // default: the live test checks that it leaves time for the 503 on AgentCore
+    // Runtime.
     BedrockAgentCoreApp::builder()
         .invocation(handle)
         .routes(routes)
@@ -265,7 +285,6 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
         .layer(middleware::from_fn(mark_reply))
         .body_limit(8 * 1024 * 1024)
         .stream_heartbeat(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(3))
         .build()?
         .run()
         .await

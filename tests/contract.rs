@@ -48,26 +48,151 @@ async fn context_report(_payload: Value, ctx: RequestContext) -> Result<Value, B
     Ok(describe(&ctx))
 }
 
+/// The API sets no pattern for a session ID, and AgentCore Runtime passes its bytes on.
 #[tokio::test]
-async fn header_names_are_case_insensitive_and_non_text_values_count_as_absent() {
+async fn header_names_are_case_insensitive_and_a_session_id_is_any_utf8_text() {
     let server = Server::start(BedrockAgentCoreApp::builder().invocation(context_report)).await;
     let body = r#"{"sessionId":"from-body"}"#;
-    // The session header value is not text, so the body session is used.
-    let mut request = format!(
-        "POST /invocations HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n\
-         X-AMZN-Bedrock-AgentCore-Runtime-Request-ID: Req-1\r\nAUTHORIZATION: Bearer abc\r\n\
-         X-Amzn-Bedrock-AgentCore-Runtime-CUSTOM-Tenant: Acme\r\nX-Amzn-Bedrock-AgentCore-Runtime-Session-Id: ",
-        body.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(b"\xff\xfe\r\n\r\n");
-    request.extend_from_slice(body.as_bytes());
+    let send = |session: &'static [u8]| {
+        let mut request = format!(
+            "POST /invocations HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n\
+             X-AMZN-Bedrock-AgentCore-Runtime-Request-ID: Req-1\r\nAUTHORIZATION: Bearer abc\r\n\
+             X-Amzn-Bedrock-AgentCore-Runtime-CUSTOM-Tenant: Acme\r\nX-Amzn-Bedrock-AgentCore-Runtime-Session-Id: ",
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(session);
+        request.extend_from_slice(b"\r\n\r\n");
+        request.extend_from_slice(body.as_bytes());
+        let server = &server;
+        async move {
+            let response = server.raw(&request).await;
+            let reply: Value = serde_json::from_str(&response[response.find("\r\n\r\n").unwrap()..]).unwrap();
+            (response, reply)
+        }
+    };
 
-    let response = server.raw(&request).await;
+    let (response, reply) = send("caf\u{e9}-\u{2713}-session".as_bytes()).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    let reply: Value = serde_json::from_str(&response[response.find("\r\n\r\n").unwrap()..]).unwrap();
-    assert_eq!((reply["session_id"].as_str(), reply["request_id"].as_str()), (Some("from-body"), Some("Req-1")));
+    let ids = (reply["session_id"].as_str(), reply["request_id"].as_str());
+    assert_eq!(ids, (Some("caf\u{e9}-\u{2713}-session"), Some("Req-1")));
     assert_eq!(reply["headers"], json!({ "authorization": "Bearer abc", CUSTOM: "Acme" }));
+
+    // Bytes that are not UTF-8 are refused. The session of the body does not replace them.
+    let (response, reply) = send(b"\xff\xfe").await;
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    assert!(reply["error"].as_str().unwrap().starts_with("Invalid sessionId"), "{reply}");
+    server.stop().await;
+}
+
+/// A body that produces its frames over time is read on the runtime of the
+/// application. When it panics, the client gets a reply that was cut, not one that
+/// looks complete.
+#[tokio::test]
+async fn panic_in_a_streaming_body_cuts_the_reply_of_an_invocation_and_of_a_customer_route() {
+    fn panics() -> axum::body::Body {
+        let frames = stream::poll_fn(|_| -> std::task::Poll<Option<Result<String, BoxError>>> {
+            panic!("the body failed");
+        });
+        axum::body::Body::from_stream(frames)
+    }
+    let handler =
+        |_payload: Value| async { Ok::<_, BoxError>(Response::from_http(axum::http::Response::new(panics()))) };
+    let routes = axum::Router::new().route("/cut", axum::routing::get(|| async { panics() }));
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler).routes(routes)).await;
+    for (method, path) in [("POST", "/invocations"), ("GET", "/cut")] {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let request = client().request(method, format!("{}{path}", server.base)).header(SESSION, "s").body("{}");
+        // The server can close the connection before or after it has sent the status.
+        let complete = match request.send().await {
+            Ok(response) => response.bytes().await.is_ok(),
+            Err(_) => false,
+        };
+        assert!(!complete, "{path}: the reply looks complete");
+    }
+    // The server still answers.
+    assert_eq!(server.ping().await["status"], "Healthy");
+    server.stop().await;
+}
+
+/// A raw body that knows its length and blocks its thread when it is polled.
+struct BlockingBody(Option<Box<dyn FnOnce() + Send>>);
+
+impl axum::body::HttpBody for BlockingBody {
+    type Data = axum::body::Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, BoxError>>> {
+        std::task::Poll::Ready(self.0.take().map(|block| {
+            block();
+            Ok(http_body::Frame::data("done".into()))
+        }))
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(if self.0.is_some() { 4 } else { 0 })
+    }
+}
+
+/// The server and `GET /ping` have a thread of their own. This runtime has one
+/// worker thread, and the handler, its stream or its raw body blocks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn ping_answers_while_a_handler_its_stream_or_its_raw_body_blocks_its_thread() {
+    const BLOCK: Duration = Duration::from_secs(1);
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let handler = move |payload: Value| {
+        let entered = entered_tx.clone();
+        let block = move || {
+            let _ = entered.send(());
+            std::thread::sleep(BLOCK);
+        };
+        async move {
+            if payload == "stream" {
+                let item = futures_util::stream::once(async move {
+                    block();
+                    Ok::<_, BoxError>("done")
+                });
+                return Ok::<_, BoxError>(Response::stream(item));
+            }
+            if payload == "raw" {
+                let body = axum::body::Body::new(BlockingBody(Some(Box::new(block))));
+                return Ok(Response::from_http(axum::http::Response::new(body)));
+            }
+            block();
+            Ok(Response::json("done"))
+        }
+    };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
+    let address = server.base.trim_start_matches("http://").to_owned();
+    // A client on a thread of its own: the runtime of this test is blocked with the handler.
+    let request = move |head: String, body: &'static str| {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(&address).unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        write!(stream, "{head} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{SESSION}: s\r\n").unwrap();
+        write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+
+    for body in ["\"json\"", "\"stream\"", "\"raw\""] {
+        let invoke = request.clone();
+        let invocation = std::thread::spawn(move || invoke("POST /invocations".to_owned(), body));
+        entered.recv_timeout(DEADLINE).expect("the handler did not start");
+        let started = std::time::Instant::now();
+        let ping = request("GET /ping".to_owned(), "");
+        let waited = started.elapsed();
+        assert!(ping.starts_with("HTTP/1.1 200") && ping.contains("Healthy"), "{body}: {ping}");
+        assert!(waited < BLOCK / 2, "{body}: the ping waited {waited:?} for the blocked thread");
+        let reply = invocation.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("done"), "{body}: {reply}");
+        // A body that knows its length keeps it, although the server reads it elsewhere.
+        assert_eq!(reply.contains("content-length: 4\r\n"), body == "\"raw\"", "{body}: {reply}");
+    }
     server.stop().await;
 }
 
@@ -130,7 +255,10 @@ async fn interrupted_upload_does_not_reach_the_handler() {
     // The client declares 100 bytes, sends 9 and closes.
     let partial =
         format!("POST /invocations HTTP/1.1\r\nHost: test\r\n{SESSION}: s\r\nContent-Length: 100\r\n\r\n{{\"n\":1}}  ");
-    server.raw(partial.as_bytes()).await;
+    let mut stream = tokio::net::TcpStream::connect(server.base.trim_start_matches("http://")).await.unwrap();
+    stream.write_all(partial.as_bytes()).await.unwrap();
+    stream.shutdown().await.unwrap();
+    read_until_closed(&mut stream).await;
     assert_eq!(server.invoke(&[(SESSION, "s")], r#"{"n":2}"#).await, (StatusCode::OK, json!({ "n": 2 })));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.stop().await;
@@ -527,7 +655,12 @@ async fn dropping_the_server_future_ends_its_connections() {
     let server = Server { base, shutdown: tokio::sync::oneshot::channel().0, task: tokio::spawn(async { Ok(()) }) };
     let mut connection = raw_request(&server, "Content-Length: 6\r\n", "\"slow\"").await;
     // The handler is running: it holds a drop signal that has not fired.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let entered = async {
+        while work.entered.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(DEADLINE, entered).await.expect("the request did not reach the handler");
     assert!(dropped.try_recv().is_err());
 
     task.abort();
@@ -548,7 +681,11 @@ async fn shutdown_reports_a_tracked_task_that_outlasts_the_grace_period() {
     let (result, elapsed) = server.shut_down().await;
     let error = result.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ShutdownTimeout);
-    assert!(error.to_string().contains("1 tracked background tasks"), "{error}");
+    // No request was in flight, so the text names the task only.
+    assert_eq!(
+        error.to_string(),
+        format!("shutdown did not finish within {GRACE:?}: 1 tracked background task is still active")
+    );
     assert!(elapsed >= GRACE && elapsed < GRACE + Duration::from_secs(2), "shutdown took {elapsed:?}");
 
     // The task was not cancelled: it is still running and ends when it is released.
