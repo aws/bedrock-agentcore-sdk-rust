@@ -2,10 +2,9 @@ use std::{
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::tasks::AsyncTasks;
+use crate::tasks::{AsyncTasks, unix_seconds};
 
 /// The health that `GET /ping` reports to AgentCore Runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +41,6 @@ pub(crate) struct PingState {
     last: Arc<Mutex<(PingStatus, u64)>>,
 }
 
-fn unix_seconds() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
-}
-
 impl PingState {
     pub(crate) fn new(handler: Option<PingHandler>, tasks: AsyncTasks) -> Self {
         Self { handler, tasks, last: Arc::new(Mutex::new((PingStatus::Healthy, unix_seconds()))) }
@@ -61,13 +56,21 @@ impl PingState {
                 .inspect_err(|_| tracing::warn!("the custom ping handler panicked, using the automatic status"))
                 .ok()
         });
-        let automatic = || if self.tasks.active_count() > 0 { PingStatus::HealthyBusy } else { PingStatus::Healthy };
-        let status = custom.unwrap_or_else(automatic);
+        let (status, tasks_changed) = match custom {
+            Some(status) => (status, 0),
+            None => {
+                let (active, changed) = self.tasks.activity();
+                (if active > 0 { PingStatus::HealthyBusy } else { PingStatus::Healthy }, changed)
+            }
+        };
 
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if last.0 != status {
             *last = (status, unix_seconds());
         }
+        // Work that started and ended between two pings changed the status twice.
+        // No ping saw it, and the session was still not idle during that time.
+        last.1 = last.1.max(tasks_changed);
         *last
     }
 }

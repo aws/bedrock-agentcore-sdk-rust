@@ -71,6 +71,7 @@ struct AppState {
     handler: handler::Erased,
     ping: ping::PingState,
     tasks: AsyncTasks,
+    workload_identity_contexts: crate::context::WorkloadIdentityContexts,
     stream_heartbeat: Duration,
 }
 
@@ -302,6 +303,7 @@ impl Builder {
             handler,
             ping: ping::PingState::new(self.ping, tasks.clone()),
             tasks,
+            workload_identity_contexts: Default::default(),
             stream_heartbeat: self.stream_heartbeat,
         };
         let (body_limit, routes, layers, warmup_hook) = (self.body_limit, self.routes, self.layers, self.warmup_hook);

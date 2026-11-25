@@ -134,6 +134,34 @@ async fn logs_carry_ids_error_reasons_no_credentials_and_one_outcome_for_each_in
     let reason = logs.lines().find(|line| line.contains("the model is unavailable")).expect(&logs);
     assert!(reason.contains("ERROR") && reason.contains("request-789") && reason.contains("session-123"), "{reason}");
 
+    // The same holds for a request that the server refuses. (body, what the log must
+    // name, what it must not hold)
+    #[derive(serde::Deserialize)]
+    struct Typed {
+        #[allow(dead_code, reason = "the test only decodes it")]
+        count: u64,
+    }
+    let typed = |_request: Typed| async { Ok::<_, BoxError>("ok") };
+    let server = Server::start(BedrockAgentCoreApp::builder().invocation(typed)).await;
+    let cases = [
+        // The session header is logged although the body cannot be parsed.
+        (r#"{"count": "#, "Invalid JSON", "EOF while parsing"),
+        ("{}", "Invalid request body format", "missing field `count`"),
+        // Serde quotes the value that has the wrong type. It is payload.
+        (r#"{"count":"SECRET-PAYLOAD"}"#, "Invalid request body format", "does not fit the request type at line 1"),
+    ];
+    for (n, (body, error, details)) in cases.into_iter().enumerate() {
+        let request_id = format!("request-refused-{n}");
+        let headers = [(SESSION, "session-123"), (REQUEST_ID, request_id.as_str())];
+        assert_eq!(server.invoke(&headers, body).await.0, StatusCode::BAD_REQUEST, "{body}");
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logs.lines().filter(|line| line.contains(&request_id)).collect();
+        let reason = lines.iter().find(|line| line.contains("invocation request refused")).expect(&logs);
+        assert!(reason.contains("WARN") && reason.contains(error) && reason.contains(details), "{reason}");
+        assert!(lines.iter().all(|line| line.contains("session-123") && !line.contains("SECRET")), "{lines:?}");
+    }
+    server.stop().await;
+
     // A handler that the shutdown deadline cancels is logged with the IDs of its invocation.
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
     let stuck = move |_payload: Value| {
@@ -256,5 +284,55 @@ mod identity {
             assert!(text.contains("GetResourceApiKey failed") && text.contains("ApiKeyBuilder"), "{text}");
             assert!(!text.to_lowercase().contains("secret"), "a synthetic credential appeared in Identity output");
         }
+        workload_identity_exchange_is_traced_without_its_body().await;
+    }
+
+    /// The AWS SDK prints the request that it sends at the TRACE level. The body of
+    /// the exchange holds the context, and then the refresh token.
+    async fn workload_identity_exchange_is_traced_without_its_body() {
+        use aws_sdk_bedrockagentcore::config::{Credentials, ProvideCredentials, Region, SharedCredentialsProvider};
+        use aws_smithy_http_client::test_util::infallible_client_fn;
+        use bedrock_agentcore::identity::WorkloadIdentityCredentials;
+
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _trace = tracing::subscriber::set_default(subscriber);
+
+        // The credentials expire in one minute, so the second call renews them.
+        let http_client = infallible_client_fn(|_request: http::Request<SdkBody>| {
+            let expiration = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 60;
+            let credentials = serde_json::json!({
+                "accessKeyId": "KEY",
+                "secretAccessKey": "SECRET-ACCESS-KEY",
+                "sessionToken": "SECRET-SESSION-TOKEN",
+                "expiration": expiration,
+            });
+            let body = serde_json::json!({ "credentials": credentials, "refreshToken": "SECRET-REFRESH" });
+            http::Response::builder().status(200).body(body.to_string()).unwrap()
+        });
+        let config = aws_types::SdkConfig::builder()
+            .region(Region::new("us-west-2"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+            .http_client(http_client)
+            .build();
+        let provider = WorkloadIdentityCredentials::new(&config);
+        let ctx = RequestContext::builder("session-trace").workload_identity_context("SECRET-CONTEXT").build();
+        for _ in 0..2 {
+            let credentials = bedrock_agentcore::context::scope(ctx.clone(), provider.provide_credentials()).await;
+            assert_eq!(credentials.unwrap().access_key_id(), "KEY");
+        }
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let requests: Vec<&str> = logs.lines().filter(|line| line.contains("transmitting request")).collect();
+        assert_eq!(requests.len(), 2, "{logs}");
+        // The second request sends the refresh token. The reply of this test client is
+        // in memory, unlike a reply from the network, so its trace line is not checked.
+        assert!(requests.iter().all(|line| !line.contains("SECRET")), "{requests:?}");
+        assert!(!logs.contains("SECRET-CONTEXT"), "{logs}");
     }
 }

@@ -94,6 +94,15 @@ pub(crate) use sealed::{Erased, Sealed};
 /// The `Marker` parameter only separates the two signatures. The compiler infers it.
 ///
 /// This trait is sealed. Other crates cannot implement it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid invocation handler",
+    label = "not a valid invocation handler",
+    note = "a handler is an `async fn(Req) -> Result<O, E>` or an `async fn(Req, RequestContext) -> Result<O, E>`",
+    note = "`Req` must implement `serde::de::DeserializeOwned + Send`, and `RequestContext` is taken by value",
+    note = "`O` must implement `serde::Serialize`, or be a `runtime::Response`",
+    note = "`E` must convert into `Box<dyn std::error::Error + Send + Sync>`",
+    note = "the function and its future must be `Send`, and the function must be `Sync + 'static`"
+)]
 pub trait InvocationHandler<Marker>: Sealed<Marker> {}
 
 impl<T: Sealed<Marker>, Marker> InvocationHandler<Marker> for T {}

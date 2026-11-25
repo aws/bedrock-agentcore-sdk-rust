@@ -1213,3 +1213,295 @@ mod propagation {
         );
     }
 }
+
+mod workload_identity {
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use aws_credential_types::{
+        Credentials,
+        provider::{ProvideCredentials, SharedCredentialsProvider},
+    };
+    use aws_sdk_bedrockagentcore::{
+        config::Region,
+        primitives::{ByteStream, SdkBody},
+    };
+    use aws_smithy_async::{
+        rt::sleep::{SharedAsyncSleep, TokioSleep},
+        time::TimeSource,
+    };
+    use aws_smithy_http_client::test_util::infallible_client_fn;
+    use aws_types::SdkConfig;
+    use futures_util::FutureExt;
+    use serde_json::{Value, json};
+
+    use crate::{RequestContext, context, identity::WorkloadIdentityCredentials};
+
+    const START: u64 = 1_800_000_000;
+
+    #[derive(Clone, Debug)]
+    struct Clock(Arc<Mutex<SystemTime>>);
+
+    impl Clock {
+        fn advance(&self, seconds: u64) {
+            *self.0.lock().unwrap() += Duration::from_secs(seconds);
+        }
+    }
+
+    impl TimeSource for Clock {
+        fn now(&self) -> SystemTime {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// The status, the `x-amzn-errortype` header and the body of a reply.
+    type Reply = (u16, &'static str, Value);
+    /// The access key that a call gets, or the end of its error text.
+    type Outcome = Result<&'static str, &'static str>;
+
+    /// A data plane that answers each exchange with the next reply of its list, and
+    /// records the body and the `Authorization` header of each request.
+    #[derive(Clone, Default)]
+    struct DataPlane {
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+        requests: Arc<Mutex<Vec<(Value, String)>>>,
+    }
+
+    impl DataPlane {
+        /// The reply to the next exchange: its status, its `x-amzn-errortype` header and its body.
+        fn reply(&self, status: u16, error_type: &'static str, body: Value) {
+            self.replies.lock().unwrap().push_back((status, error_type, body));
+        }
+
+        /// Credentials with the access key `key` that expire `lifetime` seconds after the start.
+        fn issue(&self, key: &str, lifetime: u64, refresh_token: Option<&str>) {
+            let body = json!({
+                "credentials": {
+                    "accessKeyId": key,
+                    "secretAccessKey": "SECRET-KEY",
+                    "sessionToken": "SECRET-SESSION",
+                    "expiration": START + lifetime,
+                },
+                "assumedRoleArn": "arn:aws:sts::111122223333:assumed-role/agent/session",
+                "refreshToken": refresh_token,
+                "refreshTokenExpiration": "2027-01-15T10:00:00Z",
+            });
+            self.reply(200, "", body);
+        }
+
+        /// The modes of the requests so far, each with the context or refresh token that it sent.
+        fn modes(&self) -> Vec<String> {
+            let requests = self.requests.lock().unwrap();
+            requests.iter().map(|(body, _)| body["mode"].to_string()).collect()
+        }
+
+        fn provider(&self) -> (WorkloadIdentityCredentials, Clock) {
+            let clock = Clock(Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(START))));
+            let data_plane = self.clone();
+            let http_client = infallible_client_fn(move |request: http::Request<SdkBody>| {
+                assert_eq!(request.uri().path(), "/identities/GetIAMWorkloadIdentityCredentials");
+                // The service refuses a request that has no User-Agent header.
+                assert!(request.headers()["user-agent"].to_str().unwrap().starts_with("bedrock-agentcore-rust/"));
+                let authorization = request.headers()["authorization"].to_str().unwrap().to_owned();
+                // The body is a stream, so that the runtime does not print it in its trace.
+                assert!(request.body().bytes().is_none());
+                let body = ByteStream::new(request.into_body()).collect().now_or_never().unwrap().unwrap();
+                let body = serde_json::from_slice(&body.into_bytes()).unwrap();
+                data_plane.requests.lock().unwrap().push((body, authorization));
+                let (status, error_type, body) =
+                    data_plane.replies.lock().unwrap().pop_front().expect("an exchange that the test did not expect");
+                let reply = http::Response::builder().status(status).header("x-amzn-errortype", error_type);
+                reply.body(SdkBody::from(body.to_string())).unwrap()
+            });
+            let config = SdkConfig::builder()
+                .region(Region::new("us-west-2"))
+                .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+                .http_client(http_client)
+                .time_source(clock.clone())
+                .sleep_impl(SharedAsyncSleep::new(TokioSleep::new()))
+                .build();
+            (WorkloadIdentityCredentials::new(&config), clock)
+        }
+    }
+
+    fn request(session: &str, workload_identity_context: Option<&str>) -> RequestContext {
+        let builder = RequestContext::builder(session);
+        workload_identity_context
+            .map_or_else(|| RequestContext::builder(session), |c| builder.workload_identity_context(c))
+            .build()
+    }
+
+    /// The access key of the credentials that a call in `ctx` gets.
+    async fn key(provider: &WorkloadIdentityCredentials, ctx: &RequestContext) -> String {
+        let credentials = context::scope(ctx.clone(), provider.provide_credentials()).await;
+        credentials.expect("credentials").access_key_id().to_owned()
+    }
+
+    #[tokio::test]
+    async fn each_session_gets_the_credentials_of_its_own_context() {
+        let data_plane = DataPlane::default();
+        let (provider, clock) = data_plane.provider();
+        let base = Credentials::for_tests().access_key_id().to_owned();
+
+        // No invocation carried a context yet.
+        assert_eq!(provider.provide_credentials().await.unwrap().access_key_id(), base);
+        assert_eq!(key(&provider, &request("session-0", None)).await, base);
+        assert!(data_plane.modes().is_empty());
+
+        data_plane.issue("DECORATED-1", 3600, None);
+        let first = request("session-1", Some("CONTEXT-1"));
+        let credentials = context::scope(first.clone(), provider.provide_credentials()).await.unwrap();
+        assert_eq!(credentials.access_key_id(), "DECORATED-1");
+        assert_eq!(credentials.expiry(), Some(UNIX_EPOCH + Duration::from_secs(START + 3600)));
+        assert_eq!(credentials.account_id().map(|account| account.as_str()), Some("111122223333"));
+        // The exchange is signed with the execution role credentials.
+        let authorization = data_plane.requests.lock().unwrap()[0].1.clone();
+        let scope = format!("Credential={base}/20270115/us-west-2/bedrock-agentcore/aws4_request");
+        assert!(authorization.contains(&scope), "{authorization}");
+
+        // The session keeps its credentials, also for a call outside a request context.
+        assert_eq!(key(&provider, &first).await, "DECORATED-1");
+        assert_eq!(provider.provide_credentials().await.unwrap().access_key_id(), "DECORATED-1");
+
+        // Another session gets the credentials of its own context.
+        data_plane.issue("DECORATED-2", 2 * 3600, Some("REFRESH-2"));
+        let second = request("session-2", Some("CONTEXT-2"));
+        assert_eq!(key(&provider, &second).await, "DECORATED-2");
+        assert_eq!(provider.provide_credentials().await.unwrap().access_key_id(), "DECORATED-2");
+
+        // The first session still has its own credentials. Their renewal uses its
+        // context, and not the context or the refresh token of the second session.
+        assert_eq!(key(&provider, &first).await, "DECORATED-1");
+        clock.advance(46 * 60);
+        data_plane.issue("DECORATED-1B", 2 * 3600, None);
+        assert_eq!(key(&provider, &first).await, "DECORATED-1B");
+        assert_eq!(key(&provider, &second).await, "DECORATED-2");
+        assert_eq!(
+            data_plane.modes(),
+            [
+                r#"{"issue":{"encryptedContext":"CONTEXT-1"}}"#,
+                r#"{"issue":{"encryptedContext":"CONTEXT-2"}}"#,
+                r#"{"issue":{"encryptedContext":"CONTEXT-1"}}"#,
+            ]
+        );
+
+        // A session that sent no context gets neither the identity of another session
+        // nor the execution role credentials.
+        let error = context::scope(request("session-3", None), provider.provide_credentials()).await.unwrap_err();
+        let text = std::error::Error::source(&error).unwrap().to_string();
+        assert_eq!(text, "the session has no workload identity context");
+
+        let debug = format!("{provider:?} {first:?}");
+        assert!(!debug.contains("CONTEXT") && !debug.contains("SECRET"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn credentials_are_renewed_before_they_expire_and_a_failed_renewal_fails_closed() {
+        let data_plane = DataPlane::default();
+        let (provider, clock) = data_plane.provider();
+        let ctx = request("session-1", Some("CONTEXT-1"));
+        let base = Credentials::for_tests().access_key_id().to_owned();
+
+        data_plane.issue("DECORATED-1", 3600, Some("REFRESH-1"));
+        assert_eq!(key(&provider, &ctx).await, "DECORATED-1");
+
+        // More than 15 minutes are left: no exchange. Then fewer are left.
+        clock.advance(44 * 60);
+        assert_eq!(key(&provider, &ctx).await, "DECORATED-1");
+        clock.advance(2 * 60);
+        data_plane.issue("DECORATED-2", 2 * 3600, None);
+        assert_eq!(key(&provider, &ctx).await, "DECORATED-2");
+
+        // The reply had no refresh token, so the earlier one is used. The service
+        // refuses it, and the context gets new credentials.
+        clock.advance(3600);
+        data_plane.reply(400, "ValidationException", json!({}));
+        data_plane.issue("DECORATED-3", 3 * 3600, Some("REFRESH-3"));
+        assert_eq!(key(&provider, &ctx).await, "DECORATED-3");
+        assert_eq!(
+            data_plane.modes(),
+            [
+                r#"{"issue":{"encryptedContext":"CONTEXT-1"}}"#,
+                r#"{"refresh":{"refreshToken":"REFRESH-1"}}"#,
+                r#"{"refresh":{"refreshToken":"REFRESH-1"}}"#,
+                r#"{"issue":{"encryptedContext":"CONTEXT-1"}}"#,
+            ]
+        );
+
+        // 14 minutes are left. A renewal that fails is logged and the credentials stay.
+        clock.advance(3600);
+        data_plane.reply(403, "AccessDeniedException:http://internal.amazon.com/coral/", json!({}));
+        assert_eq!(key(&provider, &ctx).await, "DECORATED-3");
+
+        // 9 minutes are left. The call fails. It does not get the execution role credentials.
+        clock.advance(5 * 60);
+        data_plane.reply(403, "", json!({ "__type": "com.amazon.coral.service#AccessDeniedException" }));
+        let error = context::scope(ctx.clone(), provider.provide_credentials()).await.unwrap_err();
+        let text = format!("{error} {error:?} {}", std::error::Error::source(&error).unwrap());
+        assert!(text.contains("GetIAMWorkloadIdentityCredentials failed: HTTP 403 (AccessDeniedException)"), "{text}");
+        assert!(!text.contains("CONTEXT") && !text.contains("REFRESH") && !text.contains(&base), "{text}");
+        assert!(data_plane.replies.lock().unwrap().is_empty(), "a reply was not requested");
+    }
+
+    /// (replies of the data plane, the access key that the call gets or the error text)
+    #[tokio::test(start_paused = true)]
+    async fn exchange_outcomes() {
+        let issued = || json!({ "credentials": { "accessKeyId": "DECORATED", "secretAccessKey": "s", "sessionToken": "t", "expiration": "2027-01-15T09:00:00Z" } });
+        let cases: [(&[(u16, Value)], Outcome); 5] = [
+            (&[(200, issued())], Ok("DECORATED")),
+            // Throttling and server errors are tried again.
+            (&[(429, json!({})), (503, json!({})), (200, issued())], Ok("DECORATED")),
+            (&[(500, json!({})), (500, json!({})), (500, json!({})), (500, json!({}))], Err("HTTP 500")),
+            (&[(200, json!({ "credentials": { "accessKeyId": "DECORATED" } }))], Err("HTTP 200 (UnexpectedResponse)")),
+            (&[(404, json!({ "code": "ResourceNotFoundException" }))], Err("HTTP 404 (ResourceNotFoundException)")),
+        ];
+        for (replies, expected) in cases {
+            let data_plane = DataPlane::default();
+            let (provider, _clock) = data_plane.provider();
+            for (status, body) in replies {
+                data_plane.reply(*status, "", body.clone());
+            }
+            let ctx = request("session-1", Some("CONTEXT-1"));
+            let result = context::scope(ctx, provider.provide_credentials()).await;
+            let outcome = result
+                .as_ref()
+                .map(Credentials::access_key_id)
+                .map_err(|error| std::error::Error::source(error).unwrap().to_string());
+            match expected {
+                Ok(key) => assert_eq!(outcome.as_deref(), Ok(key), "{replies:?}"),
+                Err(text) => {
+                    assert!(outcome.as_ref().is_err_and(|error| error.ends_with(text)), "{replies:?}: {outcome:?}")
+                }
+            }
+            assert!(data_plane.replies.lock().unwrap().is_empty(), "{replies:?}: a reply was not requested");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_without_the_operation_gets_the_execution_role_credentials_and_is_asked_again_later() {
+        let data_plane = DataPlane::default();
+        let (provider, clock) = data_plane.provider();
+        let ctx = request("session-1", Some("CONTEXT-1"));
+        let base = Credentials::for_tests().access_key_id().to_owned();
+        let unknown = || data_plane.reply(404, "UnknownOperationException", json!({}));
+
+        unknown();
+        assert_eq!(key(&provider, &ctx).await, base);
+        // No exchange during the wait of 30 seconds, then one, and the wait doubles.
+        clock.advance(29);
+        assert_eq!(key(&provider, &ctx).await, base);
+        clock.advance(2);
+        unknown();
+        assert_eq!(key(&provider, &ctx).await, base);
+        clock.advance(59);
+        assert_eq!(key(&provider, &ctx).await, base);
+        assert_eq!(data_plane.modes().len(), 2);
+
+        clock.advance(2);
+        data_plane.issue("DECORATED-1", 3600, None);
+        assert_eq!(key(&provider, &ctx).await, "DECORATED-1");
+    }
+}

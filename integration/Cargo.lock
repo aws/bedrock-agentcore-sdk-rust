@@ -589,15 +589,23 @@ dependencies = [
 name = "bedrock-agentcore"
 version = "0.0.1"
 dependencies = [
+ "aws-credential-types",
+ "aws-runtime",
  "aws-sdk-bedrockagentcore",
+ "aws-smithy-async",
+ "aws-smithy-runtime",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "aws-types",
  "axum",
+ "bytes",
  "futures-core",
  "http 1.5.0",
  "http-body 1.1.0",
+ "http-body-util",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower-layer",
  "tower-service",
