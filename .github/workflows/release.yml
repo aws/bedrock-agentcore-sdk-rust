@@ -99,6 +99,7 @@ jobs:
       pull-requests: read
     outputs:
       branch: ${{ steps.pr.outputs.branch }}
+      commit: ${{ steps.main.outputs.commit }}
     steps:
       - name: Identify the merged release PR tested by this CI run
         id: pr
@@ -111,9 +112,29 @@ jobs:
             .head.repo.full_name == $repo and (.head.ref | test("^release/v[0-9][0-9A-Za-z.-]*$"))) |
             "branch=" + .head.ref' >> "$GITHUB_OUTPUT"
 
+      - name: Fetch the protected main branch
+        if: steps.pr.outputs.branch != ''
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the tested release commit from main's history
+        if: steps.pr.outputs.branch != ''
+        id: main
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # Only commits landed on main can supply code to the downstream jobs.
+          commit=$(git rev-list --first-parent HEAD | grep -Fx -- "$TESTED_SHA") || {
+            echo 'The tested release commit is missing from the first-parent history of main.' >&2
+            exit 1
+          }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   verify:
     needs: candidate
-    if: needs.candidate.outputs.branch != ''
+    if: needs.candidate.outputs.commit != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -124,7 +145,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.candidate.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - name: Check the release version and required environment reviewers
@@ -147,7 +168,7 @@ jobs:
         run: bash .github/scripts/release-package.sh verify
 
   publish:
-    needs: verify
+    needs: [candidate, verify]
     runs-on: ubuntu-latest
     concurrency: publish-sdk-release
     environment: crates-io
@@ -157,7 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.candidate.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - name: Install the verified toolchain
@@ -181,7 +202,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.candidate.outputs.commit }}
           fetch-depth: 0
       - name: Tag the published commit and create the GitHub Release
         env:
