@@ -62,7 +62,7 @@ See the [LICENSE](LICENSE) file for our project's licensing. We will ask you to 
 
 ### Configure publishing once
 
-1. Install a GitHub App on this repository with **Contents** and **Pull requests** read/write. Set the Actions variable `RELEASE_APP_ID` and secret `RELEASE_APP_PRIVATE_KEY`. The release workflow uses its installation token to push the version branch and open a PR that triggers CI.
+1. Install a GitHub App on this repository with **Contents** and **Pull requests** read/write. Set the Actions variable `APP_ID` and secret `APP_PRIVATE_KEY`. The release workflow uses its installation token to push the version branch and open a PR that triggers CI.
 2. Create the GitHub environment `crates-io`, add the release reviewers under **Required reviewers**, and restrict deployment branches to `main`. The verification job checks the reviewer rule before requesting approval.
 3. A `bedrock-agentcore` owner must add a [crates.io trusted publisher](https://crates.io/docs/trusted-publishing) for GitHub owner `aws`, repository `bedrock-agentcore-sdk-rust`, workflow filename `release.yml`, and environment `crates-io`. The publish job exchanges GitHub OIDC for a short-lived registry token.
 
