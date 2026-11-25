@@ -15,26 +15,25 @@
 //! that the browser belongs to the user who started the request and then calls
 //! `CompleteResourceTokenAuth`. This example does not include that endpoint. See
 //! <https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/oauth2-authorization-url-session-binding.html>.
-//! AgentCore Runtime sends the URL of that endpoint with each invocation, and the
-//! request below uses it. Locally, send it in the `OAuth2CallbackUrl` header.
+//! Name the URL of that endpoint in `OAUTH2_CALLBACK_URL`. It must be one of the
+//! allowed return URLs of the workload identity. AgentCore Runtime does not send
+//! this URL to the agent.
 //!
 //! Run it with
-//! `OAUTH2_PROVIDER=my-provider OAUTH2_SCOPE=profile cargo run --example user-federation`,
+//! `OAUTH2_PROVIDER=my-provider OAUTH2_SCOPE=profile OAUTH2_CALLBACK_URL=https://app.example/oauth2/callback cargo run --example user-federation`,
 //! then:
 //!
 //! ```text
 //! curl -N localhost:8080/invocations \
 //!   -H 'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: local-session' \
 //!   -H "X-Amz-Bedrock-AgentCore-Identity-WAT: $TOKEN" \
-//!   -H 'OAuth2CallbackUrl: https://app.example/oauth2/callback' \
-//!   -H 'Accept: text/event-stream' \
 //!   -d '{"prompt": "Connect my account at the partner service."}'
 //! ```
 //!
 //! `$TOKEN` is a workload access token for the user, for example from
 //! `GetWorkloadAccessTokenForUserId`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use aws_config::BehaviorVersion;
 use bedrock_agentcore::{
@@ -58,6 +57,7 @@ struct Partner {
     identity: IdentityClient,
     provider: String,
     scope: String,
+    callback_url: String,
     ctx: RequestContext,
     /// Hands the authorization URL to the stream of the invocation.
     urls: mpsc::Sender<AuthorizationUrl>,
@@ -69,14 +69,19 @@ impl Partner {
     #[tool]
     async fn connect_account(&self) -> Result<Value, ToolError> {
         let urls = self.urls.clone();
-        let request =
-            self.identity.oauth2_token(&self.provider, AuthFlow::UserFederation).scopes([&self.scope]).on_auth_url(
-                move |url| {
-                    let urls = urls.clone();
-                    async move { urls.send(url).await.map_err(|_| "the caller is gone") }
-                },
-            );
-        // `send` finds the workload access token and the callback URL in the context.
+        let request = self
+            .identity
+            .oauth2_token(&self.provider, AuthFlow::UserFederation)
+            .scopes([&self.scope])
+            .callback_url(&self.callback_url)
+            // Behind AgentCore Runtime the agent does not learn that its caller has
+            // left: the request then asks for the token until this time has passed.
+            .timeout(Duration::from_secs(300))
+            .on_auth_url(move |url| {
+                let urls = urls.clone();
+                async move { urls.send(url).await.map_err(|_| "the caller is gone") }
+            });
+        // `send` finds the workload access token in the context.
         let token = context::scope(self.ctx.clone(), request.send())
             .await
             .map_err(|error| ToolError::msg(error.to_string()))?;
@@ -87,11 +92,16 @@ impl Partner {
     }
 }
 
+fn variable(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("set the environment variable {name}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    let provider = std::env::var("OAUTH2_PROVIDER")?;
-    let scope = std::env::var("OAUTH2_SCOPE")?;
+    let provider = variable("OAUTH2_PROVIDER")?;
+    let scope = variable("OAUTH2_SCOPE")?;
+    let callback_url = variable("OAUTH2_CALLBACK_URL")?;
 
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
     let identity = IdentityClient::new(&config);
@@ -104,6 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             identity: identity.clone(),
             provider: provider.clone(),
             scope: scope.clone(),
+            callback_url: callback_url.clone(),
             ctx,
             urls,
         });

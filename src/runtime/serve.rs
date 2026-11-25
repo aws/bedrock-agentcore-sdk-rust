@@ -1,7 +1,9 @@
 use std::{
-    future::{Future, IntoFuture},
+    future::{Future, poll_fn},
     net::{Ipv4Addr, SocketAddr},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -16,9 +18,13 @@ use axum::{
 use http_body::{Frame, SizeHint};
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, watch},
+    runtime::Handle,
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
 };
+use tracing::Instrument;
 
+use super::invocations::InFlight;
 use crate::{Error, ErrorKind, tasks::AsyncTasks};
 
 const PORT: u16 = 8080;
@@ -42,10 +48,122 @@ pub(crate) async fn bind(addr: SocketAddr) -> Result<TcpListener, Error> {
         .map_err(|source| Error::new(ErrorKind::Bind, format!("failed to bind {addr}")).with_source(source))
 }
 
+/// The runtime that runs the code of the customer: the invocation handler, the
+/// body of its reply, the routes of the customer and the warmup handlers. It is the
+/// runtime that called `run` or one of the `serve` methods. The server reads
+/// requests and answers `GET /ping` on a thread of its own, as the Python SDK
+/// does, so a handler that blocks its thread does not stop the health check.
+///
+/// It is empty for a router that the customer serves, where all code runs in the
+/// task of the connection.
+#[derive(Clone, Default)]
+pub(crate) struct AppRuntime(Arc<OnceLock<Handle>>);
+
+/// Ends the task when the request that waits for it is dropped: the client has
+/// disconnected, or the shutdown deadline has passed.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl AppRuntime {
+    fn set_current(&self) {
+        let _ = self.0.set(Handle::current());
+    }
+
+    /// Runs `future` to its end and returns its output. The future keeps the
+    /// tracing span of the caller.
+    pub(crate) async fn run<F>(&self, future: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let Some(handle) = self.0.get() else { return future.await };
+        let mut task = AbortOnDrop(handle.spawn(future.in_current_span()));
+        match (&mut task.0).await {
+            Ok(output) => output,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            // The runtime of the application is shutting down and has dropped the future.
+            Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// Reads a body where `run` runs a future. A body of the application can do
+    /// work in each poll, whether it knows its length or not. The returned body has
+    /// the size hint of `body`, so the reply keeps its `Content-Length`.
+    pub(crate) fn pump(&self, body: Body) -> Body {
+        let Some(handle) = self.0.get().filter(|_| !body.is_end_stream()) else { return body };
+        let remaining = body.size_hint();
+        let (frames, received) = mpsc::channel(1);
+        handle.spawn(async move {
+            let mut body = body;
+            // A body that panics ends with an error. Without this boundary the task
+            // would end, and the client would take the reply for a complete one.
+            let mut next = poll_fn(|cx| {
+                catch_unwind(AssertUnwindSafe(|| Pin::new(&mut body).poll_frame(cx)))
+                    .unwrap_or_else(|_| Poll::Ready(Some(Err(axum::Error::new("the response body panicked")))))
+            });
+            // The body is polled for a frame only when the server has taken the
+            // frame before it, so a slow reader stops the source.
+            while let Ok(permit) = frames.reserve().await {
+                let frame = tokio::select! {
+                    biased;
+                    _ = frames.closed() => break,
+                    frame = &mut next => frame,
+                };
+                let Some(frame) = frame else { break };
+                let failed = frame.is_err();
+                permit.send(frame);
+                if failed {
+                    break;
+                }
+            }
+        });
+        Body::new(Pumped { frames: received, remaining })
+    }
+}
+
+/// The frames of a body that is read on the runtime of the application. Dropping
+/// it stops the reading and drops the body there.
+struct Pumped {
+    frames: mpsc::Receiver<Result<Frame<Bytes>, axum::Error>>,
+    /// The size hint of the body, less the data that has passed.
+    remaining: SizeHint,
+}
+
+impl HttpBody for Pumped {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = self.frames.poll_recv(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &frame
+            && let Some(data) = frame.data_ref()
+        {
+            let sent = data.len() as u64;
+            let (lower, upper) = (self.remaining.lower(), self.remaining.upper());
+            self.remaining.set_lower(lower.saturating_sub(sent));
+            if let Some(upper) = upper {
+                self.remaining.set_upper(upper.saturating_sub(sent));
+            }
+        }
+        frame
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.remaining
+    }
+}
+
 /// What `serve` needs for the shutdown.
 pub(crate) struct Shutdown {
     pub(crate) grace: Duration,
     pub(crate) tasks: AsyncTasks,
+    pub(crate) in_flight: InFlight,
+    pub(crate) runtime: AppRuntime,
 }
 
 /// How long the server waits for its connections to close after it has cancelled
@@ -64,16 +182,32 @@ pub(crate) async fn serve(
     // Dropping the sender also cancels: a dropped server future ends its requests.
     let (cancel, cancelled) = watch::channel(false);
     let router = cancellable(router, cancelled);
-    let (signalled, mut was_signalled) = oneshot::channel::<()>();
-    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-        signal.await;
-        let _ = signalled.send(());
-    });
-    let mut server = std::pin::pin!(server.into_future());
+    shutdown.runtime.set_current();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut server = std::pin::pin!(serve_on_its_thread(listener, router, stopped)?);
     let mut closed = tokio::select! {
         _ = server.as_mut() => true,
-        _ = &mut was_signalled => false,
+        _ = signal => {
+            let _ = stop.send(());
+            false
+        }
     };
+
+    // AgentCore Runtime can end the process before the grace period ends. The work
+    // that the shutdown interrupts is therefore named now, not at the deadline.
+    if !closed {
+        let invocations = shutdown.in_flight.log_interrupted();
+        let tasks = shutdown.tasks.info();
+        let names: Vec<&str> = tasks.running().iter().map(|task| task.name()).collect();
+        let grace = shutdown.grace;
+        tracing::info!(
+            invocations,
+            active_tasks = names.len(),
+            tasks = ?names,
+            ?grace,
+            "shutdown started: waiting for requests in flight and tracked tasks"
+        );
+    }
 
     // The grace period starts at the signal.
     let deadline = tokio::time::Instant::now().checked_add(shutdown.grace);
@@ -94,23 +228,74 @@ pub(crate) async fn serve(
         }
     };
     if finished {
+        tracing::info!("shutdown finished: no request in flight and no tracked task is left");
         return Ok(());
     }
 
+    // Requests are cancelled only when the server still had some at the deadline.
+    let requests_cancelled = !closed;
     let _ = cancel.send(true);
     if !closed {
         closed = tokio::time::timeout(CLOSE_WAIT, server.as_mut()).await.is_ok();
     }
     let active_tasks = shutdown.tasks.active_count();
-    tracing::warn!(connections_closed = closed, active_tasks, "shutdown did not finish within the grace period");
-    Err(Error::new(
-        ErrorKind::ShutdownTimeout,
-        format!(
-            "shutdown did not finish within {:?}: requests in flight were cancelled and \
-             {active_tasks} tracked background tasks are still active",
-            shutdown.grace
-        ),
-    ))
+    tracing::warn!(
+        requests_cancelled,
+        connections_closed = closed,
+        active_tasks,
+        "shutdown did not finish within the grace period"
+    );
+    Err(Error::new(ErrorKind::ShutdownTimeout, timeout_message(shutdown.grace, requests_cancelled, active_tasks)))
+}
+
+/// Names the work that outlived the grace period: requests, tracked tasks or both.
+fn timeout_message(grace: Duration, requests_cancelled: bool, active_tasks: usize) -> String {
+    let tasks = match active_tasks {
+        0 => None,
+        1 => Some("1 tracked background task is still active".to_owned()),
+        count => Some(format!("{count} tracked background tasks are still active")),
+    };
+    let causes: Vec<&str> =
+        requests_cancelled.then_some("requests in flight were cancelled").into_iter().chain(tasks.as_deref()).collect();
+    format!("shutdown did not finish within {grace:?}: {}", causes.join(" and "))
+}
+
+/// Starts the server on a thread of its own, with a runtime of one thread. The
+/// server stops accepting connections when `stop` completes or its sender is
+/// dropped. The returned receiver completes when all connections have closed.
+/// Dropping the receiver ends the server and its connections at once.
+fn serve_on_its_thread(
+    listener: TcpListener,
+    router: axum::Router,
+    stop: oneshot::Receiver<()>,
+) -> Result<oneshot::Receiver<()>, Error> {
+    let failed =
+        |source: std::io::Error| Error::new(ErrorKind::Serve, "failed to start the server thread").with_source(source);
+    // The listener moves from the runtime of the application to the runtime of the server.
+    let listener = listener.into_std().map_err(failed)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(failed)?;
+    // A subscriber that is the default of the calling thread only also gets the lines of the server.
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let (mut done, finished) = oneshot::channel::<()>();
+    let serve = move || {
+        let _default = tracing::dispatcher::set_default(&dispatch);
+        runtime.block_on(async move {
+            let listener = match TcpListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(error) => return tracing::error!(%error, "the server thread could not use the listener"),
+            };
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                let _ = stop.await;
+            });
+            tokio::select! {
+                _ = server => {}
+                _ = done.closed() => {}
+            }
+        });
+        // The runtime is dropped here, and its connections with it.
+    };
+    std::thread::Builder::new().name("agentcore-server".to_owned()).spawn(serve).map_err(failed)?;
+    Ok(finished)
 }
 
 /// Makes every request of `router` end when `cancelled` becomes true or its sender
@@ -272,6 +457,20 @@ mod tests {
         drop(cancel);
         assert!(read.await.unwrap().is_err());
         assert_eq!(dropped.recv().await, Some(()));
+    }
+
+    #[test]
+    fn timeout_message_names_only_the_work_that_outlived_the_grace_period() {
+        let cases = [
+            (true, 0, "requests in flight were cancelled"),
+            (false, 1, "1 tracked background task is still active"),
+            (false, 2, "2 tracked background tasks are still active"),
+            (true, 3, "requests in flight were cancelled and 3 tracked background tasks are still active"),
+        ];
+        for (requests_cancelled, active_tasks, causes) in cases {
+            let message = timeout_message(Duration::from_secs(3), requests_cancelled, active_tasks);
+            assert_eq!(message, format!("shutdown did not finish within 3s: {causes}"));
+        }
     }
 
     #[test]

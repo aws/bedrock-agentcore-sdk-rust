@@ -22,7 +22,7 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
 
 The app serves `POST /invocations` and `GET /ping` on port 8080.
 
-This SDK hosts the agent. An agent framework writes it. The examples use the [Strands Agents SDK for Rust](https://github.com/strands-agents/harness-sdk/pull/6447): [examples/echo.rs](examples/echo.rs) is a complete agent with one tool, [examples/streaming.rs](examples/streaming.rs) streams the reply of the agent, and [examples/background.rs](examples/background.rs) runs the agent in a background task.
+This SDK hosts the agent. An agent framework writes it. The examples that call a model use the [Strands Agents SDK for Rust](https://github.com/strands-agents/harness-sdk/pull/6447). [examples/echo.rs](examples/echo.rs) is a complete agent with one tool.
 
 ### Handlers
 

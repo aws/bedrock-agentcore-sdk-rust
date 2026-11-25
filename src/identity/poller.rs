@@ -1,35 +1,50 @@
 use std::{future::Future, time::Duration};
 
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep_until};
 
 use super::AccessToken;
 use crate::{Error, ErrorKind};
 
-/// The wait before each request for the token.
+/// The default wait before each request for the token.
 pub(super) const INTERVAL: Duration = Duration::from_secs(5);
-/// How long new requests for the token are started.
+/// The default time during which new requests for the token are started.
 pub(super) const BUDGET: Duration = Duration::from_secs(600);
 
-/// Calls `fetch` every [`INTERVAL`] until it returns a token or fails.
+/// Calls `fetch` every `interval` until it returns a token or fails.
 ///
-/// The budget is checked before each wait, as in the TypeScript SDK. A request that
-/// starts within the budget is awaited to its end, so a token can arrive after the
-/// budget has passed. Dropping the returned future stops the wait or the request in
-/// progress.
-pub(super) async fn poll<F, Fut>(mut fetch: F) -> Result<AccessToken, Error>
+/// No request starts after the budget has passed: when the next request would start
+/// later, the wait ends with the budget. A request that starts within the budget is
+/// awaited to its end, so a token can arrive after the budget has passed. Dropping
+/// the returned future stops the wait or the request in progress.
+pub(super) async fn poll<F, Fut>(interval: Duration, budget: Duration, mut fetch: F) -> Result<AccessToken, Error>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Option<AccessToken>, Error>>,
 {
-    let start = Instant::now();
-    while start.elapsed() < BUDGET {
-        sleep(INTERVAL).await;
+    // A budget that cannot be added to the clock has no end.
+    let deadline = Instant::now().checked_add(budget);
+    loop {
+        // An interval that cannot be added to the clock ends later than any budget.
+        match (Instant::now().checked_add(interval), deadline) {
+            (Some(next), None) => sleep_until(next).await,
+            (Some(next), Some(deadline)) if next <= deadline => sleep_until(next).await,
+            (_, Some(deadline)) => {
+                sleep_until(deadline).await;
+                break;
+            }
+            // Neither time can be added to the clock, so the wait has no end.
+            (None, None) => std::future::pending().await,
+        }
+        // The task can resume later than the time that it asked for.
+        if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+            break;
+        }
         if let Some(token) = fetch().await? {
             return Ok(token);
         }
     }
     Err(Error::new(
         ErrorKind::AuthorizationTimedOut,
-        format!("Polling timed out after {} seconds. User may not have completed authorization.", BUDGET.as_secs()),
+        format!("Polling timed out after {} seconds. User may not have completed authorization.", budget.as_secs()),
     ))
 }

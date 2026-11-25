@@ -1,8 +1,9 @@
 //! An agent with a tool that gets an API key from AgentCore Identity.
 //!
 //! The key belongs to an API key credential provider of AgentCore Identity. Name the
-//! provider in `API_KEY_PROVIDER`. On AgentCore Runtime every invocation carries a
-//! workload access token, and the request for the key uses it.
+//! provider in `API_KEY_PROVIDER`. AgentCore Runtime sends a workload access token
+//! with an invocation whose caller names a user: a `runtimeUserId` with IAM
+//! authorization, or a JWT. The request for the key uses it.
 //!
 //! The Strands Agents SDK writes the agent. It runs each tool call on a task of its
 //! own, and the request context of this SDK belongs to the task of the invocation.
@@ -19,7 +20,8 @@
 //! ```
 //!
 //! Add `-H "X-Amz-Bedrock-AgentCore-Identity-WAT: $TOKEN"` with a workload access
-//! token of your workload identity to get a key locally.
+//! token of a workload identity to get a key locally. The documentation of the
+//! `identity` module shows how to create one for local tests.
 
 use std::sync::Arc;
 
@@ -59,7 +61,8 @@ impl Partner {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    let provider = std::env::var("API_KEY_PROVIDER")?;
+    let provider = std::env::var("API_KEY_PROVIDER")
+        .map_err(|_| "set API_KEY_PROVIDER to the name of an API key credential provider")?;
 
     // One client and one model for all invocations. The client holds no token.
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;

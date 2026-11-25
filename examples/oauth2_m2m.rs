@@ -2,8 +2,9 @@
 //!
 //! The token belongs to an OAuth2 credential provider of AgentCore Identity with the
 //! client credentials grant. Name the provider in `OAUTH2_PROVIDER` and a scope of
-//! its resource server in `OAUTH2_SCOPE`. On AgentCore Runtime every invocation
-//! carries a workload access token, and the request for the token uses it.
+//! its resource server in `OAUTH2_SCOPE`. AgentCore Runtime sends a workload access
+//! token with an invocation whose caller names a user: a `runtimeUserId` with IAM
+//! authorization, or a JWT. The request for the token uses it.
 //!
 //! The Strands Agents SDK writes the agent. It runs each tool call on a task of its
 //! own, and the request context of this SDK belongs to the task of the invocation.
@@ -20,7 +21,8 @@
 //!   -d '{"prompt": "Get a token for the partner service."}'
 //! ```
 //!
-//! `$TOKEN` is a workload access token of your workload identity. Without the header
+//! `$TOKEN` is a workload access token of a workload identity. The documentation of
+//! the `identity` module shows how to create one for local tests. Without the header
 //! the tool fails with the error for a missing token, and the agent reports that.
 
 use std::sync::Arc;
@@ -67,8 +69,9 @@ impl Partner {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_ansi(false).init();
-    let provider = std::env::var("OAUTH2_PROVIDER")?;
-    let scope = std::env::var("OAUTH2_SCOPE")?;
+    let provider = std::env::var("OAUTH2_PROVIDER")
+        .map_err(|_| "set OAUTH2_PROVIDER to the name of an OAuth2 credential provider")?;
+    let scope = std::env::var("OAUTH2_SCOPE").map_err(|_| "set OAUTH2_SCOPE to a scope of its resource server")?;
 
     // One client and one model for all invocations. The client holds no token.
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;

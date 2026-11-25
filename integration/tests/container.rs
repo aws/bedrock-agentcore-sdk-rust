@@ -73,8 +73,9 @@ fn stop(container: &Container) -> (String, Duration) {
     (docker(&["inspect", "--format", "{{.State.ExitCode}}", &container.0]), took)
 }
 
-/// The agent's grace period is 3 seconds. A stream that is still running then is
-/// ended, and the agent exits by itself with an error instead of being killed.
+/// The agent has the default grace period of 8 seconds. A stream that is still
+/// running then is ended, and the agent exits by itself with an error instead of
+/// being killed.
 #[tokio::test]
 async fn sigterm_during_an_endless_stream_ends_the_agent_at_the_grace_deadline() {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().unwrap();
@@ -90,7 +91,7 @@ async fn sigterm_during_an_endless_stream_ends_the_agent_at_the_grace_deadline()
     let (exit_code, took) = stop(&container);
     let logs = docker(&["logs", &container.0]);
     assert_eq!(exit_code, "1", "{logs}");
-    assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(15), "the stop took {took:?}\n{logs}");
+    assert!(took >= Duration::from_secs(8) && took < Duration::from_secs(15), "the stop took {took:?}\n{logs}");
     assert!(logs.contains("shutdown did not finish within the grace period"), "{logs}");
     // The stream ends for the client: the server closed the connection.
     while let Ok(Some(_)) = stream.chunk().await {}
@@ -244,16 +245,17 @@ async fn identity_actions_fail_without_a_token_and_without_credentials() {
     };
     let api_key = json!({ "action": "api_key", "provider": "rustsdk-test-key", "expected": "synthetic" });
     let m2m = json!({ "action": "oauth2_m2m", "provider": "rustsdk-test-m2m", "scopes": ["test/read"] });
-    let missing_token = "A workload access token is required. Set .workload_access_token(..) to a nonempty \
-                         token or omit the setter to use a token from the request context.";
-
     for (action, operation) in [(api_key, "GetResourceApiKey"), (m2m, "GetResourceOauth2Token")] {
         // No token: the action fails before the AWS SDK is used.
-        assert_eq!(invoke(None, action.clone()).await, (500, json!({ "error": missing_token })), "{operation}");
+        let (status, reply) = invoke(None, action.clone()).await;
+        let names_the_cause =
+            reply["error"].as_str().is_some_and(|error| error.contains("the invocation carried none"));
+        assert!(status == 500 && names_the_cause, "{operation}: {status} {reply}");
         // A token and no credentials: the AWS SDK fails before it sends a request.
         let started = Instant::now();
-        let (status, reply) = invoke(Some("SYNTHETIC-WAT"), action).await;
-        let expected = format!("{operation} failed: dispatch failure");
+        let (status, reply) = invoke(Some("SYNTHETIC-WAT"), action.clone()).await;
+        let provider = action["provider"].as_str().unwrap();
+        let expected = format!("{operation} for provider {provider} failed: dispatch failure");
         assert_eq!((status, &reply), (500, &json!({ "error": expected })), "{operation}");
         assert!(started.elapsed() < Duration::from_secs(25), "{operation} took {:?}", started.elapsed());
     }
@@ -262,7 +264,8 @@ async fn identity_actions_fail_without_a_token_and_without_credentials() {
     assert_eq!((status, &reply["has_workload_access_token"]), (200, &json!(true)));
 
     let logs = docker(&["logs", &container.0]);
-    assert!(logs.contains("GetResourceApiKey failed") && !logs.contains("SYNTHETIC-WAT"), "{logs}");
+    let logged = logs.contains("GetResourceApiKey for provider rustsdk-test-key failed");
+    assert!(logged && !logs.contains("SYNTHETIC-WAT"), "{logs}");
     // The image carries the root certificates that the TLS client of the AWS SDK reads.
     let roots = docker(&["cp", &format!("{}:/etc/ssl/certs/ca-certificates.crt", container.0), "-"]);
     assert!(roots.contains("-----BEGIN CERTIFICATE-----"), "no root certificates in the image");

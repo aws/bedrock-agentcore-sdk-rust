@@ -4,7 +4,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -22,9 +22,21 @@ use axum::{
 use futures_core::Stream;
 use serde::Serialize;
 
-use super::{handler::BoxError, invocations::error_response};
+use super::{
+    handler::{BoxError, Failure, panic_text},
+    invocations::{error_response, refused},
+};
 
 pub(crate) const DEFAULT_STREAM_HEARTBEAT: Duration = Duration::from_secs(30);
+/// A longer interval, such as `Duration::MAX`, cannot be added to the clock. tokio
+/// caps its own sleeps at the same 30 years.
+const MAX_STREAM_HEARTBEAT: Duration = Duration::from_secs(86400 * 365 * 30);
+
+tokio::task_local! {
+    /// The heartbeat of the app, in place around the routes given to `Builder::routes`.
+    pub(crate) static ROUTE_HEARTBEAT: Duration;
+}
+
 const STREAM_NOT_ACCEPTED: &str = "Streaming response requires Accept: text/event-stream header. \
      Please include this header in your request to receive streaming data.";
 
@@ -58,8 +70,9 @@ type Events = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 ///
 /// [`stream`](Self::stream) sends Server-Sent Events. A request with no `Accept` header
 /// gets the stream, as the Python SDK sends it. A request whose `Accept` header does
-/// not allow `text/event-stream`, by the rules above, receives `406`.
-/// See [`stream`](Self::stream) for the event format and the error rules.
+/// not allow `text/event-stream`, by the rules above, receives `406`. The server
+/// decides this after the handler has returned the stream and before it reads the
+/// stream. See [`stream`](Self::stream) for the event format and the error rules.
 ///
 /// # Status codes behind AgentCore Runtime
 ///
@@ -71,7 +84,9 @@ type Events = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>;
 ///
 /// `Response` also implements axum's [`IntoResponse`]. Returned from a route that is
 /// not the invocation route, a value is always encoded as JSON and a stream is always
-/// sent.
+/// sent. The stream uses the heartbeat of the app on a route given to
+/// [`Builder::routes`](super::Builder::routes), and the default of 30 seconds on any
+/// other route.
 pub struct Response {
     kind: Kind,
 }
@@ -92,7 +107,9 @@ impl Response {
 
     /// A reply with the given status holding `value`.
     ///
-    /// If `value` fails to serialize, the client receives a `500` JSON error.
+    /// If `value` fails to serialize, the client receives a `500` JSON error. HTTP
+    /// allows no body for a `1xx`, `204` or `304` status, so the server sends such a
+    /// reply without `value`.
     pub fn with_status<T: Serialize>(status: StatusCode, value: T) -> Self {
         Self { kind: Kind::Value { status, json: serde_json::to_vec(&value) } }
     }
@@ -102,6 +119,12 @@ impl Response {
     ///
     /// The body can be a stream. The request context stays available through
     /// [`context::current`](crate::context::current) while the server reads it.
+    ///
+    /// When the body fails or panics, the server logs the cause and closes the
+    /// connection. A direct caller sees a reply that was cut. In tests against
+    /// AgentCore Runtime, the caller of `InvokeAgentRuntime` received such a reply
+    /// as a complete one. Send a last item that the caller checks when it must know
+    /// that the reply is complete.
     pub fn from_http(response: http::Response<Body>) -> Self {
         Self { kind: Kind::Http(Box::new(response)) }
     }
@@ -116,6 +139,34 @@ impl Response {
     /// The stream runs after the handler has returned, so it must own what it uses.
     /// The request context stays available through
     /// [`context::current`](crate::context::current) while the stream runs.
+    ///
+    /// # Do the work inside the stream
+    ///
+    /// The server sends nothing while the handler runs, not even the status, and it
+    /// checks the `Accept` header only when the handler has returned. A handler
+    /// should therefore return the stream at once and do its work as the first step
+    /// of the stream. The work then starts no earlier than the reply, the heartbeat
+    /// covers it, and a request that gets `406` starts none of it:
+    ///
+    /// ```
+    /// use std::convert::Infallible;
+    ///
+    /// use bedrock_agentcore::runtime::Response;
+    /// use futures_util::{StreamExt, stream};
+    ///
+    /// async fn handler(prompt: String) -> Result<Response, Infallible> {
+    ///     let reply = stream::once(async move {
+    ///         let words = slow_lookup(prompt).await;
+    ///         stream::iter(words.into_iter().map(Ok::<_, Infallible>))
+    ///     })
+    ///     .flatten();
+    ///     Ok(Response::stream(reply))
+    /// }
+    /// # async fn slow_lookup(prompt: String) -> Vec<String> { vec![prompt] }
+    /// ```
+    ///
+    /// A handler that must decide before it starts work can read the `Accept` header
+    /// from [`RequestContext::request_headers`](crate::RequestContext::request_headers).
     ///
     /// When the connection to the agent closes, the server drops the stream. Behind
     /// AgentCore Runtime that connection belongs to the service, not to the caller of
@@ -136,7 +187,8 @@ impl Response {
     /// An item that fails to serialize ends it the same way with the text
     /// `Failed to serialize response`. So does an unwinding panic in the stream, in the
     /// serializer of an item, in the conversion of an error or in the destructors of a
-    /// stream that has ended, with the text `Internal error`.
+    /// stream that has ended, with the text `Internal error`. The log line of the
+    /// failure names the cause in each case.
     /// To reply with a JSON `500` instead, return `Err` from the handler before it
     /// creates the stream.
     ///
@@ -170,17 +222,26 @@ impl Response {
                 if accept.is_some_and(|accept| !allows_stream(accept)) {
                     // Dropping the stream runs the handler's destructors, which can panic.
                     let _ = catch_unwind(AssertUnwindSafe(|| drop(events)));
-                    return error_response(StatusCode::NOT_ACCEPTABLE, STREAM_NOT_ACCEPTED, None);
+                    return refused(StatusCode::NOT_ACCEPTABLE, STREAM_NOT_ACCEPTED, None);
                 }
-                let mut response = Sse::new(events).keep_alive(KeepAlive::new().interval(heartbeat)).into_response();
+                let keep_alive = KeepAlive::new().interval(heartbeat.min(MAX_STREAM_HEARTBEAT));
+                let mut response = Sse::new(events).keep_alive(keep_alive).into_response();
                 response.extensions_mut().insert(failed);
                 return response;
             }
-            Kind::Value { status, json: Ok(json) } => (status, json),
             Kind::Value { json: Err(error), .. } => {
                 tracing::error!(%error, "failed to serialize the invocation response");
                 return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to serialize response", None);
             }
+            // HTTP allows no body for these statuses.
+            Kind::Value { status, .. }
+                if status.is_informational()
+                    || status == StatusCode::NO_CONTENT
+                    || status == StatusCode::NOT_MODIFIED =>
+            {
+                return status.into_response();
+            }
+            Kind::Value { status, json: Ok(json) } => (status, json),
         };
         let (content_type, body) = match negotiate(accept.unwrap_or_default()) {
             Encoding::Json => ("application/json", json),
@@ -200,7 +261,8 @@ impl Response {
 
 impl IntoResponse for Response {
     fn into_response(self) -> axum::response::Response {
-        self.into_http(None, DEFAULT_STREAM_HEARTBEAT)
+        let heartbeat = ROUTE_HEARTBEAT.try_with(|heartbeat| *heartbeat).unwrap_or(DEFAULT_STREAM_HEARTBEAT);
+        self.into_http(None, heartbeat)
     }
 }
 
@@ -261,14 +323,28 @@ fn negotiate(accept: &str) -> Encoding {
 /// serialization or a panic becomes one last `error` event, then the stream ends.
 struct EventStream<S>(Option<Pin<Box<S>>>, StreamFailed);
 
-/// Set when a stream has ended with the error event. The response status is 200 by
-/// then, so the outcome log reads this flag to report the invocation as failed.
+/// How a stream failed. The response status is 200 by then, so the outcome log reads
+/// this value to report the invocation as failed.
 #[derive(Clone, Default)]
-pub(crate) struct StreamFailed(Arc<AtomicBool>);
+pub(crate) struct StreamFailed(Arc<(OnceLock<Failure>, AtomicBool)>);
 
 impl StreamFailed {
-    pub(crate) fn get(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+    /// The failure, when the stream has ended with the error event.
+    pub(crate) fn get(&self) -> Option<&Failure> {
+        self.0.0.get()
+    }
+
+    /// The outcome line of the invocation reports the failure. Without this call,
+    /// on a route that has no outcome line, the stream logs its failure itself.
+    pub(crate) fn claim(&self) {
+        self.0.1.store(true, Ordering::Relaxed);
+    }
+
+    fn set(&self, failure: Failure) {
+        if !self.0.1.load(Ordering::Relaxed) {
+            tracing::error!(error = failure.error, causes = failure.causes, "the response stream failed");
+        }
+        let _ = self.0.0.set(failure);
     }
 }
 
@@ -277,7 +353,11 @@ enum Step {
     Pending,
     End,
     Data(String),
-    Failure(String),
+    Failure(Failure),
+}
+
+fn internal_error(cause: &str) -> Failure {
+    Failure { error: "Internal error".to_owned(), causes: Some(cause.to_owned()) }
 }
 
 impl<S> EventStream<S> {
@@ -306,24 +386,28 @@ where
             Poll::Ready(None) => Step::End,
             Poll::Ready(Some(Ok(item))) => match serde_json::to_string(&item) {
                 Ok(json) => Step::Data(json),
-                Err(_) => Step::Failure("Failed to serialize response".to_owned()),
+                // The caller gets a fixed text. The cause is for the log.
+                Err(error) => Step::Failure(Failure {
+                    error: "Failed to serialize response".to_owned(),
+                    causes: Some(error.to_string()),
+                }),
             },
-            Poll::Ready(Some(Err(error))) => Step::Failure(error.into().to_string()),
+            Poll::Ready(Some(Err(error))) => Step::Failure(Failure::of(error.into())),
         }));
-        let message = match step.unwrap_or_else(|_| Step::Failure("Internal error".to_owned())) {
+        let step = step.unwrap_or_else(|panic| Step::Failure(internal_error(panic_text(panic.as_ref()))));
+        let failure = match step {
             Step::Pending => return Poll::Pending,
             Step::Data(json) => return Poll::Ready(Some(Ok(Event::default().data(json)))),
-            Step::End if self.drop_stream() => "Internal error".to_owned(),
+            Step::End if self.drop_stream() => internal_error("a destructor of the stream panicked"),
             Step::End => return Poll::Ready(None),
-            Step::Failure(message) => {
+            Step::Failure(failure) => {
                 // The stream has already failed. A panic in its destructors adds nothing.
                 self.drop_stream();
-                message
+                failure
             }
         };
-        self.1.0.store(true, Ordering::Relaxed);
-        tracing::error!(error = message, "the response stream failed");
-        let data = serde_json::json!({ "error": message }).to_string();
+        let data = serde_json::json!({ "error": failure.error }).to_string();
+        self.1.set(failure);
         Poll::Ready(Some(Ok(Event::default().event("error").data(data))))
     }
 }

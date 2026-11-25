@@ -57,12 +57,9 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
                 return Ok(json!({ "report": report, "active_tasks": ctx.tasks().active_count() }));
             };
 
-            // The guard is created here and moved into the task. The task stays tracked
-            // until it ends, however it ends.
-            let guard = ctx.tasks().track("research");
-            let task_id = guard.id();
-            let work = context::scope(ctx.clone(), async move {
-                let _guard = guard;
+            // `tracked` registers the task here and ties it to the work. The task stays
+            // tracked until the work ends, however it ends.
+            let work = ctx.tasks().tracked("research", async move {
                 let report = research(model, prompt).await.unwrap_or_else(|error| format!("failed: {error}"));
                 tracing::info!(characters = report.len(), "background work finished");
                 if let Ok(mut slot) = REPORT.lock() {
@@ -71,10 +68,8 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
             });
             // `context::scope` carries the request context. The tracing span is separate:
             // `in_current_span` keeps the request ID and session ID on the task's log lines.
-            tokio::spawn(work.in_current_span());
-            Ok::<Value, std::convert::Infallible>(
-                json!({ "started": task_id.to_string(), "active_tasks": ctx.tasks().active_count() }),
-            )
+            tokio::spawn(context::scope(ctx.clone(), work).in_current_span());
+            Ok::<Value, std::convert::Infallible>(json!({ "active_tasks": ctx.tasks().active_count() }))
         }
     };
     BedrockAgentCoreApp::builder().invocation(handle).build()?.run().await

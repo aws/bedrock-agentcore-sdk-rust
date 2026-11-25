@@ -33,8 +33,6 @@ use tokio::sync::mpsc;
 
 const LEGACY_WAT: &str = "WorkloadAccessToken";
 const CALLBACK: &str = "OAuth2CallbackUrl";
-const MISSING_TOKEN: &str = "A workload access token is required. Set .workload_access_token(..) to a nonempty token \
-                             or omit the setter to use a token from the request context.";
 
 /// Answers every request for an API key with a key that names the token it carried.
 fn key_rule() -> Rule {
@@ -74,8 +72,9 @@ async fn handler_uses_the_canonical_token_header_then_the_legacy_one_and_fails_w
 
     // The error of the SDK is the reply of the runtime, and no request was made.
     for headers in [&[(SESSION, "s")][..], &[(SESSION, "s"), (WAT, "")]] {
-        let reply = server.invoke(headers, "{}").await;
-        assert_eq!(reply, (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": MISSING_TOKEN })));
+        let (status, reply) = server.invoke(headers, "{}").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(reply["error"].as_str().unwrap().contains("the invocation carried none"), "{reply}");
     }
     assert_eq!(rule.num_calls(), 2);
     server.stop().await;
@@ -96,7 +95,7 @@ async fn failed_call_is_reported_without_the_token_or_the_cause() {
         reply,
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": "GetResourceApiKey failed: AccessDeniedException (request ID: request-1)" })
+            json!({ "error": "GetResourceApiKey for provider orders failed: AccessDeniedException (HTTP 403, request ID: request-1)" })
         )
     );
     server.stop().await;
