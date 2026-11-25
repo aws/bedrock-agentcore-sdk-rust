@@ -1,6 +1,7 @@
 //! Execution role credentials that carry the workload identity of the agent.
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -10,7 +11,7 @@ use aws_credential_types::{
     Credentials,
     provider::{self, ProvideCredentials, SharedCredentialsProvider, error::CredentialsError, future},
 };
-use aws_runtime::auth::{SigV4OperationSigningConfig, sigv4};
+use aws_runtime::auth::{PayloadSigningOverride, SigV4OperationSigningConfig, sigv4};
 use aws_sdk_bedrockagentcore::config::endpoint::{DefaultResolver, Params, ResolveEndpoint};
 use aws_smithy_async::time::SharedTimeSource;
 use aws_smithy_runtime::client::{
@@ -30,9 +31,12 @@ use aws_smithy_types::{
     DateTime, body::SdkBody, config_bag::Layer, date_time::Format, retry::RetryConfig, timeout::TimeoutConfig,
 };
 use aws_types::{SdkConfig, SigningName, region::SigningRegion};
+use bytes::Bytes;
+use http_body_util::Full;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::context;
+use crate::context::{self, WorkloadIdentityContexts};
 
 const OPERATION: &str = "GetIAMWorkloadIdentityCredentials";
 const PATH: &str = "/identities/GetIAMWorkloadIdentityCredentials";
@@ -74,9 +78,12 @@ const UNAVAILABLE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 /// - Before any invocation carried a context, the credentials of the configuration
 ///   that the provider was created from. On AgentCore Runtime these are the execution
 ///   role credentials.
-/// - After that, the credentials for the latest context. They are requested on the
-///   first AWS call of a session, kept for the session, and renewed before they expire.
-///   A new session gets new credentials.
+/// - After that, the credentials for the context of the session of the call. A session
+///   keeps its latest context, so an invocation without one uses the context of an
+///   earlier invocation of the same session. The credentials are requested on the first
+///   AWS call of the session, kept for it, and renewed before they expire. The context,
+///   the credentials and the refresh token of one session are never used for another.
+/// - A call in a session that sent no context fails, when another session sent one.
 /// - When the exchange fails, the call fails. The provider does not go back to the
 ///   execution role credentials, because the call would then run without the workload
 ///   identity.
@@ -89,7 +96,7 @@ const UNAVAILABLE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 /// [request context](crate::context) of the AWS call. A task started with
 /// `tokio::spawn` does not inherit it: wrap its future in
 /// [`context::scope`](crate::context::scope). A call outside a request context uses
-/// the credentials of the latest invocation that had one.
+/// the session of the latest call that had a context.
 ///
 /// # The identity cache
 ///
@@ -117,10 +124,10 @@ struct Inner {
 
 #[derive(Default)]
 struct State {
-    session_id: Option<String>,
-    context: Option<String>,
-    /// The credentials of this session.
-    issued: Option<Issued>,
+    /// The session of the latest call that had a context, and the store that holds it.
+    latest: Option<(String, WorkloadIdentityContexts)>,
+    /// The credentials of each session.
+    issued: HashMap<String, Issued>,
     unavailable_until: Option<SystemTime>,
     unavailable_backoff: Duration,
 }
@@ -138,7 +145,7 @@ impl fmt::Debug for Issued {
 }
 
 /// The body of a request. It holds the context or a refresh token.
-struct ExchangeRequest(String);
+struct ExchangeRequest(Bytes);
 
 impl fmt::Debug for ExchangeRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -204,21 +211,27 @@ impl WorkloadIdentityCredentials {
 
     async fn resolve(&self) -> provider::Result {
         let mut state = self.inner.state.lock().await;
-        if let Some(ctx) = context::current() {
-            if state.session_id.as_deref() != Some(ctx.session_id()) {
-                state.session_id = Some(ctx.session_id().to_owned());
-                state.issued = None;
+        let current =
+            context::current().map(|ctx| (ctx.session_id().to_owned(), ctx.workload_identity_contexts().clone()));
+        let in_request = current.is_some();
+        let found = current.or_else(|| state.latest.clone()).and_then(|(session, contexts)| {
+            let context = contexts.get(&session)?;
+            Some((session, contexts, context))
+        });
+        let Some((session, contexts, context)) = found else {
+            // The identity of another session must not sign the calls of this one, and
+            // the execution role alone would drop the workload identity.
+            if in_request && state.latest.is_some() {
+                return Err(CredentialsError::provider_error("the session has no workload identity context"));
             }
-            if let Some(context) = ctx.workload_identity_context() {
-                state.context = Some(context.to_owned());
-            }
-        }
-        let Some(context) = state.context.clone() else { return self.base().await };
+            return self.base().await;
+        };
+        state.latest = Some((session.clone(), contexts));
         let now = self.inner.time.now();
         if state.unavailable_until.is_some_and(|until| now < until) {
             return self.base().await;
         }
-        let current = state.issued.as_ref().map(|issued| issued.credentials.clone());
+        let current = state.issued.get(&session).map(|issued| issued.credentials.clone());
         let expiry = current.as_ref().and_then(Credentials::expiry);
         let remaining = expiry.and_then(|expiry| expiry.duration_since(now).ok()).unwrap_or_default();
         if let Some(current) = &current
@@ -227,20 +240,22 @@ impl WorkloadIdentityCredentials {
             return Ok(current.clone());
         }
 
-        match self.obtain(&state, &context, now).await {
+        match self.obtain(state.issued.get(&session), &context, now).await {
             Ok(mut issued) => {
                 if state.unavailable_until.take().is_some() {
                     tracing::warn!("workload identity credentials are available again");
                 }
                 state.unavailable_backoff = Duration::ZERO;
                 if issued.refresh_token.is_none()
-                    && let Some(previous) = state.issued.take()
+                    && let Some(previous) = state.issued.remove(&session)
                 {
                     issued.refresh_token = previous.refresh_token;
                     issued.refresh_token_expiration = previous.refresh_token_expiration;
                 }
                 let credentials = issued.credentials.clone();
-                state.issued = Some(issued);
+                // Sessions that ended leave when their credentials have expired.
+                state.issued.retain(|_, issued| issued.credentials.expiry().is_some_and(|expiry| now < expiry));
+                state.issued.insert(session, issued);
                 Ok(credentials)
             }
             Err(error) if error.is(UNKNOWN_OPERATION) => {
@@ -267,8 +282,8 @@ impl WorkloadIdentityCredentials {
 
     /// Renews the credentials of the session with its refresh token, or requests the
     /// first ones with the context.
-    async fn obtain(&self, state: &State, context: &str, now: SystemTime) -> Result<Issued, ExchangeError> {
-        let refresh_token = state.issued.as_ref().and_then(|issued| {
+    async fn obtain(&self, current: Option<&Issued>, context: &str, now: SystemTime) -> Result<Issued, ExchangeError> {
+        let refresh_token = current.and_then(|issued| {
             let usable =
                 issued.refresh_token_expiration.is_none_or(|expiration| now + REFRESH_TOKEN_MARGIN < expiration);
             issued.refresh_token.as_ref().filter(|_| usable)
@@ -305,6 +320,12 @@ impl WorkloadIdentityCredentials {
             ..Default::default()
         });
         layer.store_put(SensitiveOutput);
+        // The runtime prints a body that is in memory when it traces the request. This
+        // body holds the context or a refresh token, so it is given as a stream, which
+        // is not printed. The signer cannot read a stream and gets the hash here.
+        let body = Bytes::from(body.to_string());
+        let hash: String = Sha256::digest(&body).iter().map(|byte| format!("{byte:02x}")).collect();
+        layer.store_put(PayloadSigningOverride::Precomputed(hash));
         let auth = RuntimeComponentsBuilder::new("WorkloadIdentityCredentials")
             .with_auth_scheme_option_resolver(Some(StaticAuthSchemeOptionResolver::new(vec![sigv4::SCHEME_ID])))
             .with_auth_scheme(SharedAuthScheme::new(sigv4::SigV4AuthScheme::new()))
@@ -331,7 +352,9 @@ impl WorkloadIdentityCredentials {
                 let request = http::Request::post(PATH)
                     .header(http::header::CONTENT_TYPE, "application/json")
                     .header(http::header::USER_AGENT, USER_AGENT);
-                Ok(HttpRequest::try_from(request.body(SdkBody::from(body.0))?)?)
+                let request = request.header(http::header::CONTENT_LENGTH, body.0.len());
+                let stream = SdkBody::retryable(move || SdkBody::from_body_1_x(Full::new(body.0.clone())));
+                Ok(HttpRequest::try_from(request.body(stream)?)?)
             })
             .deserializer(parse);
         if let Some(http_client) = config.http_client() {
@@ -340,7 +363,7 @@ impl WorkloadIdentityCredentials {
         if let Some(sleep) = config.sleep_impl() {
             operation = operation.sleep_impl(sleep);
         }
-        operation.build().invoke(ExchangeRequest(body.to_string())).await.map_err(|error| match error {
+        operation.build().invoke(ExchangeRequest(body)).await.map_err(|error| match error {
             SdkError::ServiceError(error) => error.into_err(),
             SdkError::TimeoutError(_) => failed("Timeout"),
             SdkError::ResponseError(_) => failed(ExchangeError::UNEXPECTED_RESPONSE),

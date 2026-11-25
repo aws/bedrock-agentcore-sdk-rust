@@ -2,7 +2,10 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 
 use crate::{
     RequestContext,
-    context::{RequestContextBuilder, WORKLOAD_ACCESS_TOKEN_HEADER as WORKLOAD_ACCESS_TOKEN, WorkloadAccessToken},
+    context::{
+        RequestContextBuilder, WORKLOAD_ACCESS_TOKEN_HEADER as WORKLOAD_ACCESS_TOKEN, WorkloadAccessToken,
+        WorkloadIdentityContexts,
+    },
     tasks::AsyncTasks,
 };
 
@@ -38,14 +41,19 @@ pub(crate) fn context(
     session_id: String,
     request_id: String,
     tasks: AsyncTasks,
+    workload_identity_contexts: WorkloadIdentityContexts,
 ) -> RequestContext {
-    let mut builder: RequestContextBuilder = RequestContext::builder(session_id).request_id(request_id).tasks(tasks);
+    let mut builder: RequestContextBuilder = RequestContext::builder(session_id)
+        .request_id(request_id)
+        .tasks(tasks)
+        .workload_identity_contexts(workload_identity_contexts);
     if let Some(token) = text(headers, WORKLOAD_ACCESS_TOKEN).or_else(|| text(headers, LEGACY_WORKLOAD_ACCESS_TOKEN)) {
         builder = builder.workload_access_token(WorkloadAccessToken::new(token));
     }
     if let Some(url) = text(headers, OAUTH2_CALLBACK_URL) {
         builder = builder.oauth2_callback_url(url);
     }
+    // The session keeps the context from here on, also when this invocation makes no AWS call.
     if let Some(context) = text(headers, WORKLOAD_IDENTITY_CONTEXT) {
         builder = builder.workload_identity_context(context);
     }

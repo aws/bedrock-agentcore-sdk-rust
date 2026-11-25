@@ -147,7 +147,8 @@ let s3 = aws_sdk_s3::Client::new(&config);
 ```
 
 - Until an invocation carries a context, the clients use the execution role credentials.
-- After that, a call fails when the exchange fails. It does not go back to the execution role credentials.
+- Each session has its own context, credentials and refresh token. A session keeps its context for a later invocation that carries none.
+- After that, a call fails when the exchange fails, or when its session sent no context. It does not go back to the execution role credentials.
 - Where the service does not support the exchange, the clients use the execution role credentials.
 - A task started with `tokio::spawn` needs `context::scope`, as for the workload access token.
 - A child process, such as the AWS CLI, uses the execution role credentials.

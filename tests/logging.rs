@@ -284,5 +284,55 @@ mod identity {
             assert!(text.contains("GetResourceApiKey failed") && text.contains("ApiKeyBuilder"), "{text}");
             assert!(!text.to_lowercase().contains("secret"), "a synthetic credential appeared in Identity output");
         }
+        workload_identity_exchange_is_traced_without_its_body().await;
+    }
+
+    /// The AWS SDK prints the request that it sends at the TRACE level. The body of
+    /// the exchange holds the context, and then the refresh token.
+    async fn workload_identity_exchange_is_traced_without_its_body() {
+        use aws_sdk_bedrockagentcore::config::{Credentials, ProvideCredentials, Region, SharedCredentialsProvider};
+        use aws_smithy_http_client::test_util::infallible_client_fn;
+        use bedrock_agentcore::identity::WorkloadIdentityCredentials;
+
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _trace = tracing::subscriber::set_default(subscriber);
+
+        // The credentials expire in one minute, so the second call renews them.
+        let http_client = infallible_client_fn(|_request: http::Request<SdkBody>| {
+            let expiration = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 60;
+            let credentials = serde_json::json!({
+                "accessKeyId": "KEY",
+                "secretAccessKey": "SECRET-ACCESS-KEY",
+                "sessionToken": "SECRET-SESSION-TOKEN",
+                "expiration": expiration,
+            });
+            let body = serde_json::json!({ "credentials": credentials, "refreshToken": "SECRET-REFRESH" });
+            http::Response::builder().status(200).body(body.to_string()).unwrap()
+        });
+        let config = aws_types::SdkConfig::builder()
+            .region(Region::new("us-west-2"))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::for_tests()))
+            .http_client(http_client)
+            .build();
+        let provider = WorkloadIdentityCredentials::new(&config);
+        let ctx = RequestContext::builder("session-trace").workload_identity_context("SECRET-CONTEXT").build();
+        for _ in 0..2 {
+            let credentials = bedrock_agentcore::context::scope(ctx.clone(), provider.provide_credentials()).await;
+            assert_eq!(credentials.unwrap().access_key_id(), "KEY");
+        }
+
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let requests: Vec<&str> = logs.lines().filter(|line| line.contains("transmitting request")).collect();
+        assert_eq!(requests.len(), 2, "{logs}");
+        // The second request sends the refresh token. The reply of this test client is
+        // in memory, unlike a reply from the network, so its trace line is not checked.
+        assert!(requests.iter().all(|line| !line.contains("SECRET")), "{requests:?}");
+        assert!(!logs.contains("SECRET-CONTEXT"), "{logs}");
     }
 }

@@ -23,7 +23,13 @@ pub(crate) async fn route_context(State(state): State<AppState>, mut request: Re
     request.extensions_mut().insert(AppRoute);
     let Some(session_id) = headers::session_id(request.headers()) else { return next.run(request).await };
     let request_id = headers::request_id(request.headers());
-    let ctx = headers::context(request.headers(), session_id, request_id, state.tasks.clone());
+    let ctx = headers::context(
+        request.headers(),
+        session_id,
+        request_id,
+        state.tasks.clone(),
+        state.workload_identity_contexts.clone(),
+    );
     request.extensions_mut().insert(ctx.clone());
     let response = context::scope(ctx.clone(), next.run(request)).await;
     // The body can be a stream that is read after the handler has returned.

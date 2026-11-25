@@ -378,8 +378,12 @@ async fn handler_dropped_at_the_shutdown_deadline_stops_polling() {
 /// credentials sign the AWS call of the handler.
 #[tokio::test]
 async fn workload_identity_context_header_decides_the_credentials_of_an_aws_call() {
-    use aws_sdk_bedrockagentcore::config::{BehaviorVersion, Credentials, SharedCredentialsProvider};
+    use aws_sdk_bedrockagentcore::{
+        config::{BehaviorVersion, Credentials, SharedCredentialsProvider},
+        primitives::ByteStream,
+    };
     use bedrock_agentcore::identity::WorkloadIdentityCredentials;
+    use futures_util::FutureExt;
 
     const CONTEXT: &str = "x-amzn-bedrock-agentcore-runtime-encrypted-workload-identity-context";
     // The access key that signed each call of the handler, and the status of the next exchange.
@@ -395,7 +399,8 @@ async fn workload_identity_context_header_decides_the_credentials_of_an_aws_call
             return reply(200, json!({ "workloadAccessToken": "token" }));
         }
         assert_eq!(access_key, "ANOTREAL", "the exchange is signed with the execution role credentials");
-        let body: Value = serde_json::from_slice(request.body().bytes().unwrap()).unwrap();
+        let body = ByteStream::new(request.into_body()).collect().now_or_never().unwrap().unwrap();
+        let body: Value = serde_json::from_slice(&body.into_bytes()).unwrap();
         let context = body["mode"]["issue"]["encryptedContext"].as_str().unwrap();
         let credentials = json!({
             "accessKeyId": format!("KEY-FOR-{context}"),
@@ -412,27 +417,38 @@ async fn workload_identity_context_header_decides_the_credentials_of_an_aws_call
         .http_client(http_client)
         .build();
     let client = Client::new(&WorkloadIdentityCredentials::configure(&config));
-    let handler = move |_payload: Value| {
+    // The handler makes its AWS call only when the payload asks for it.
+    let handler = move |calls_aws: bool| {
         let call = client.get_workload_access_token().workload_name("agent").send();
-        async move { call.await.map(|_| "called").map_err(|error| BoxError::from(error.to_string())) }
+        async move {
+            if calls_aws {
+                call.await.map_err(|error| BoxError::from(error.to_string()))?;
+            }
+            Ok::<_, BoxError>("done")
+        }
     };
     let server = Server::start(BedrockAgentCoreApp::builder().invocation(handler)).await;
 
-    // (session, context header, status of the exchange, status of the invocation, access key of the call)
+    // (session, context header, whether the handler calls AWS, status of the exchange,
+    // status of the invocation, access key of the call)
     let cases = [
-        ("session-1", None, 200, StatusCode::OK, Some("ANOTREAL")),
-        ("session-1", Some("CONTEXT-1"), 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-1")),
-        // A later invocation of the session without the header keeps the credentials.
-        ("session-1", None, 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-1")),
+        ("session-1", None, true, 200, StatusCode::OK, Some("ANOTREAL")),
+        // The session keeps a context that arrives with an invocation that makes no AWS call.
+        ("session-1", Some("CONTEXT-1"), false, 200, StatusCode::OK, None),
+        ("session-1", None, true, 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-1")),
         // The exchange fails for the next session. The handler's call is not sent.
-        ("session-2", Some("CONTEXT-2"), 403, StatusCode::INTERNAL_SERVER_ERROR, None),
-        ("session-2", Some("CONTEXT-2"), 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-2")),
+        ("session-2", Some("CONTEXT-2"), true, 403, StatusCode::INTERNAL_SERVER_ERROR, None),
+        ("session-2", Some("CONTEXT-2"), true, 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-2")),
+        // Back in the first session, an invocation without the header has the identity of that session.
+        ("session-1", None, true, 200, StatusCode::OK, Some("KEY-FOR-CONTEXT-1")),
+        // A session that sent no context gets no identity of another session.
+        ("session-3", None, true, 200, StatusCode::INTERNAL_SERVER_ERROR, None),
     ];
-    for (session, context, exchange, expected, access_key) in cases {
+    for (session, context, calls_aws, exchange, expected, access_key) in cases {
         *exchange_status.lock().unwrap() = exchange;
         let mut headers = vec![(SESSION, session)];
         headers.extend(context.map(|context| (CONTEXT, context)));
-        let (status, reply) = server.invoke(&headers, "{}").await;
+        let (status, reply) = server.invoke(&headers, calls_aws.to_string()).await;
         assert_eq!(status, expected, "{session} {context:?}: {reply}");
         assert_eq!(
             std::mem::take(&mut *signed_by.lock().unwrap()),

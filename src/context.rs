@@ -26,7 +26,11 @@
 //! stored token would be sent on behalf of a later request, which may belong to
 //! another user or carry no token at all.
 
-use std::{fmt, future::Future, sync::Arc};
+use std::{
+    fmt,
+    future::Future,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 
@@ -113,6 +117,31 @@ impl fmt::Debug for WorkloadAccessToken {
     }
 }
 
+/// The encrypted workload identity contexts that an app received, one for each
+/// session. Clones share the same store. A session keeps its context for a later
+/// invocation that carries none.
+#[derive(Clone, Default)]
+pub(crate) struct WorkloadIdentityContexts(Arc<Mutex<Vec<(String, String)>>>);
+
+impl WorkloadIdentityContexts {
+    /// An app has few sessions at a time. The oldest context leaves when one more arrives.
+    const MAX_SESSIONS: usize = 64;
+
+    fn record(&self, session_id: &str, context: String) {
+        let mut contexts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        contexts.retain(|(session, _)| session != session_id);
+        if contexts.len() == Self::MAX_SESSIONS {
+            contexts.remove(0);
+        }
+        contexts.push((session_id.to_owned(), context));
+    }
+
+    pub(crate) fn get(&self, session_id: &str) -> Option<String> {
+        let contexts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        contexts.iter().find(|(session, _)| session == session_id).map(|(_, context)| context.clone())
+    }
+}
+
 /// Metadata of one invocation.
 ///
 /// The value is immutable and cheap to clone. Its `Debug` output contains header names
@@ -127,7 +156,7 @@ struct Inner {
     request_id: String,
     workload_access_token: Option<WorkloadAccessToken>,
     oauth2_callback_url: Option<String>,
-    workload_identity_context: Option<String>,
+    workload_identity_contexts: WorkloadIdentityContexts,
     headers: HeaderMap,
     tasks: AsyncTasks,
 }
@@ -145,7 +174,7 @@ impl RequestContext {
                 request_id: String::new(),
                 workload_access_token: None,
                 oauth2_callback_url: None,
-                workload_identity_context: None,
+                workload_identity_contexts: WorkloadIdentityContexts::default(),
                 headers: HeaderMap::new(),
                 tasks: AsyncTasks::new(),
             },
@@ -178,11 +207,12 @@ impl RequestContext {
         self.inner.oauth2_callback_url.as_deref()
     }
 
-    /// The encrypted workload identity context that AgentCore Runtime sent with this
-    /// invocation. `WorkloadIdentityCredentials` exchanges it for credentials.
+    /// The encrypted workload identity contexts of the app that received this
+    /// invocation. `WorkloadIdentityCredentials` exchanges the one of a session for
+    /// credentials.
     #[cfg(feature = "identity")]
-    pub(crate) fn workload_identity_context(&self) -> Option<&str> {
-        self.inner.workload_identity_context.as_deref()
+    pub(crate) fn workload_identity_contexts(&self) -> &WorkloadIdentityContexts {
+        &self.inner.workload_identity_contexts
     }
 
     /// The request headers that an agent may forward to other services.
@@ -212,7 +242,10 @@ impl fmt::Debug for RequestContext {
             .field("request_id", &self.inner.request_id)
             .field("workload_access_token", &self.inner.workload_access_token)
             .field("oauth2_callback_url", &self.inner.oauth2_callback_url.as_ref().map(|_| "<set>"))
-            .field("workload_identity_context", &self.inner.workload_identity_context.as_ref().map(|_| "<set>"))
+            .field(
+                "workload_identity_context",
+                &self.inner.workload_identity_contexts.get(&self.inner.session_id).map(|_| "<set>"),
+            )
             .field("headers", &self.inner.headers.keys().map(HeaderName::as_str).collect::<Vec<_>>())
             .finish()
     }
@@ -243,11 +276,20 @@ impl RequestContextBuilder {
         self
     }
 
-    /// Sets the encrypted workload identity context. The runtime server reads it from
-    /// the `X-Amzn-Bedrock-AgentCore-Runtime-Encrypted-Workload-Identity-Context`
-    /// header. It is not in [`RequestContext::headers`] and `Debug` does not show it.
-    pub fn workload_identity_context(mut self, context: impl Into<String>) -> Self {
-        self.inner.workload_identity_context = Some(context.into());
+    /// Sets the encrypted workload identity context of the session. The runtime
+    /// server reads it from the
+    /// `X-Amzn-Bedrock-AgentCore-Runtime-Encrypted-Workload-Identity-Context` header
+    /// and keeps it for later invocations of the session. It is not in
+    /// [`RequestContext::headers`] and `Debug` does not show it.
+    pub fn workload_identity_context(self, context: impl Into<String>) -> Self {
+        self.inner.workload_identity_contexts.record(&self.inner.session_id, context.into());
+        self
+    }
+
+    /// Sets the store that the contexts of all invocations of an app share.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn workload_identity_contexts(mut self, contexts: WorkloadIdentityContexts) -> Self {
+        self.inner.workload_identity_contexts = contexts;
         self
     }
 

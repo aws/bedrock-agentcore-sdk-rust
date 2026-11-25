@@ -1225,13 +1225,17 @@ mod workload_identity {
         Credentials,
         provider::{ProvideCredentials, SharedCredentialsProvider},
     };
-    use aws_sdk_bedrockagentcore::{config::Region, primitives::SdkBody};
+    use aws_sdk_bedrockagentcore::{
+        config::Region,
+        primitives::{ByteStream, SdkBody},
+    };
     use aws_smithy_async::{
         rt::sleep::{SharedAsyncSleep, TokioSleep},
         time::TimeSource,
     };
     use aws_smithy_http_client::test_util::infallible_client_fn;
     use aws_types::SdkConfig;
+    use futures_util::FutureExt;
     use serde_json::{Value, json};
 
     use crate::{RequestContext, context, identity::WorkloadIdentityCredentials};
@@ -1302,7 +1306,10 @@ mod workload_identity {
                 // The service refuses a request that has no User-Agent header.
                 assert!(request.headers()["user-agent"].to_str().unwrap().starts_with("bedrock-agentcore-rust/"));
                 let authorization = request.headers()["authorization"].to_str().unwrap().to_owned();
-                let body = serde_json::from_slice(request.body().bytes().unwrap()).unwrap();
+                // The body is a stream, so that the runtime does not print it in its trace.
+                assert!(request.body().bytes().is_none());
+                let body = ByteStream::new(request.into_body()).collect().now_or_never().unwrap().unwrap();
+                let body = serde_json::from_slice(&body.into_bytes()).unwrap();
                 data_plane.requests.lock().unwrap().push((body, authorization));
                 let (status, error_type, body) =
                     data_plane.replies.lock().unwrap().pop_front().expect("an exchange that the test did not expect");
@@ -1334,14 +1341,14 @@ mod workload_identity {
     }
 
     #[tokio::test]
-    async fn credentials_follow_the_context_and_the_session() {
+    async fn each_session_gets_the_credentials_of_its_own_context() {
         let data_plane = DataPlane::default();
-        let (provider, _clock) = data_plane.provider();
+        let (provider, clock) = data_plane.provider();
         let base = Credentials::for_tests().access_key_id().to_owned();
 
         // No invocation carried a context yet.
         assert_eq!(provider.provide_credentials().await.unwrap().access_key_id(), base);
-        assert_eq!(key(&provider, &request("session-1", None)).await, base);
+        assert_eq!(key(&provider, &request("session-0", None)).await, base);
         assert!(data_plane.modes().is_empty());
 
         data_plane.issue("DECORATED-1", 3600, None);
@@ -1359,19 +1366,34 @@ mod workload_identity {
         assert_eq!(key(&provider, &first).await, "DECORATED-1");
         assert_eq!(provider.provide_credentials().await.unwrap().access_key_id(), "DECORATED-1");
 
-        // A new session gets new credentials, with the latest context when it sent none.
-        data_plane.issue("DECORATED-2", 3600, None);
-        assert_eq!(key(&provider, &request("session-2", None)).await, "DECORATED-2");
-        data_plane.issue("DECORATED-3", 3600, None);
-        assert_eq!(key(&provider, &request("session-3", Some("CONTEXT-3"))).await, "DECORATED-3");
+        // Another session gets the credentials of its own context.
+        data_plane.issue("DECORATED-2", 2 * 3600, Some("REFRESH-2"));
+        let second = request("session-2", Some("CONTEXT-2"));
+        assert_eq!(key(&provider, &second).await, "DECORATED-2");
+        assert_eq!(provider.provide_credentials().await.unwrap().access_key_id(), "DECORATED-2");
+
+        // The first session still has its own credentials. Their renewal uses its
+        // context, and not the context or the refresh token of the second session.
+        assert_eq!(key(&provider, &first).await, "DECORATED-1");
+        clock.advance(46 * 60);
+        data_plane.issue("DECORATED-1B", 2 * 3600, None);
+        assert_eq!(key(&provider, &first).await, "DECORATED-1B");
+        assert_eq!(key(&provider, &second).await, "DECORATED-2");
         assert_eq!(
             data_plane.modes(),
             [
                 r#"{"issue":{"encryptedContext":"CONTEXT-1"}}"#,
+                r#"{"issue":{"encryptedContext":"CONTEXT-2"}}"#,
                 r#"{"issue":{"encryptedContext":"CONTEXT-1"}}"#,
-                r#"{"issue":{"encryptedContext":"CONTEXT-3"}}"#,
             ]
         );
+
+        // A session that sent no context gets neither the identity of another session
+        // nor the execution role credentials.
+        let error = context::scope(request("session-3", None), provider.provide_credentials()).await.unwrap_err();
+        let text = std::error::Error::source(&error).unwrap().to_string();
+        assert_eq!(text, "the session has no workload identity context");
+
         let debug = format!("{provider:?} {first:?}");
         assert!(!debug.contains("CONTEXT") && !debug.contains("SECRET"), "{debug}");
     }

@@ -22,7 +22,10 @@ identity = [
     "dep:aws-smithy-runtime-api",
     "dep:aws-smithy-types",
     "dep:aws-types",
+    "dep:bytes",
+    "dep:http-body-util",
     "dep:serde_json",
+    "dep:sha2",
     "tokio/sync",
     "tokio/time",
     "dep:tracing",
@@ -51,12 +54,15 @@ aws-smithy-runtime = { version = "1.16", features = ["client"], optional = true 
 aws-smithy-types = { version = "1.9", optional = true }
 aws-smithy-runtime-api = { version = "1", features = ["client"], optional = true }
 aws-types = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
 futures-core = { version = "0.3", optional = true }
 http = "1"
+http-body-util = { version = "0.1", optional = true }
 http-body = { version = "1", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "http2", "json"], optional = true }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
 tokio = { version = "1.48", default-features = false, features = ["rt"] }
 tower-layer = { version = "0.3.3", optional = true }
 tower-service = { version = "0.3.3", optional = true }

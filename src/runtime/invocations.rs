@@ -133,7 +133,13 @@ async fn respond(
     };
     drop(payload);
 
-    let ctx = headers::context(headers, session_id, request_id, state.tasks.clone());
+    let ctx = headers::context(
+        headers,
+        session_id,
+        request_id,
+        state.tasks.clone(),
+        state.workload_identity_contexts.clone(),
+    );
     let result = context::scope(ctx.clone(), state.handler.call(body, ctx.clone())).await;
     let response = match result {
         Ok(response) => {
