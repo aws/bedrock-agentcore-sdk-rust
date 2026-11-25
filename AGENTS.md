@@ -9,6 +9,7 @@ This repository is the Amazon Bedrock AgentCore SDK for Rust, the crate `bedrock
 | `src/runtime/`, `src/identity/` | The two modules. Unit tests are in `tests.rs` of each module. |
 | `tests/` | Tests that serve an app on a real socket: `contract`, `logging`, `identity`. |
 | `examples/` | One runnable agent for each capability. |
+| `examples/strands/` | A separate package that is not published. It holds agents written with the Strands Agents SDK for Rust, which needs a newer Rust than `rust-version` and comes from a git revision until it is published. No CI job builds it yet. |
 | `integration/` | A separate crate that is not published. It holds the test agent, its `Dockerfile`, the container and live tests, the fixture script and the bootstrap stack. |
 | `justfile` | Every command that CI runs. |
 | `.github/workflows/ci.yaml` | The CI jobs. Each job calls `just` recipes. |

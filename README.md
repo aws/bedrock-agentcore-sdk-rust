@@ -153,6 +153,26 @@ let s3 = aws_sdk_s3::Client::new(&config);
 - A task started with `tokio::spawn` needs `context::scope`, as for the workload access token.
 - A child process, such as the AWS CLI, uses the execution role credentials.
 
+## Write the agent with Strands Agents
+
+This SDK hosts the agent. An agent framework writes it. [examples/strands](examples/strands) has four agents written with the [Strands Agents SDK for Rust](https://github.com/strands-agents/harness-sdk/pull/6447):
+
+| Agent | Shows |
+| --- | --- |
+| [agent](examples/strands/src/bin/agent.rs) | An agent with one tool that replies with JSON. |
+| [streaming](examples/strands/src/bin/streaming.rs) | The reply of the agent as Server-Sent Events. |
+| [background](examples/strands/src/bin/background.rs) | An agent that works in a background task while `GET /ping` reports `HealthyBusy`. |
+| [identity](examples/strands/src/bin/identity.rs) | Tools that get an API key and an OAuth2 token from AgentCore Identity. |
+
+```sh
+cd examples/strands
+cargo run --bin agent
+```
+
+The agents are a separate package with its own lock file. Strands needs Rust 1.96, and it is not published yet, so the package takes it from the pull request that adds it.
+
+Strands runs each tool call on a task of its own. The request context of this SDK belongs to the task of the invocation, so a tool that calls AgentCore Identity carries the `RequestContext` and enters it again with `context::scope`. The `identity` agent shows it.
+
 ## Features
 
 | Feature | Default | Provides |
