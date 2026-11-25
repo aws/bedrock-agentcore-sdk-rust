@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -5,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from release import next_version, prepare, release_notes
+from release import next_version, prepare, release_notes, reviewed_notes
 
 
 class VersionTests(unittest.TestCase):
@@ -29,6 +30,9 @@ class VersionTests(unittest.TestCase):
             ("0.1.0", "promote", "stable"),
             ("0.1.0-beta.1", "promote", "rc"),
             ("0.1.0-rc.1", "prerelease", "beta"),
+            ("0.1.0-beta.2", "patch", "stable"),
+            ("0.1.0-beta.2", "minor", "beta"),
+            ("0.1.0-beta.2", "major", "stable"),
         ]:
             with self.subTest(current=current, bump=bump, channel=channel), self.assertRaises(ValueError):
                 next_version(current, bump, channel)
@@ -47,23 +51,59 @@ class PrepareTests(unittest.TestCase):
         for filename in ("Cargo.lock", "integration/Cargo.lock"):
             Path(filename).write_text(self.lock)
         Path("CHANGELOG.md").write_text("# Changelog\n\n## v0.1.0\n\nOlder notes.\n")
+        subprocess.run(["git", "init", "-q"], check=True)
+        subprocess.run(["git", "add", "."], check=True)
+        self.base = self.commit("Initial SDK")
+
+    def commit(self, subject):
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "-qm", subject, "--allow-empty"], check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 
     def test_only_sdk_entries_change_and_notes_round_trip(self):
         notes = "## What's Changed\n\n* Support `$example`."
-        prepare("0.1.1", notes)
+        prepare("0.1.1", notes, self.base)
         for filename in ("Cargo.lock", "integration/Cargo.lock"):
             self.assertEqual(Path(filename).read_text(), self.lock.replace('"0.1.0"', '"0.1.1"', 1))
         self.assertIn('version = "0.1.1"', Path("Cargo.toml").read_text())
         changelog = Path("CHANGELOG.md").read_text()
-        self.assertEqual(release_notes("0.1.1", changelog), notes)
+        self.assertEqual(reviewed_notes("release/v0.1.1", self.base), notes)
         self.assertEqual(release_notes("0.1.0", changelog), "Older notes.")
 
     def test_stale_integration_lock_leaves_release_files_intact(self):
         Path("integration/Cargo.lock").write_text(self.lock.replace("0.1.0", "0.0.1"))
-        before = {path: path.read_bytes() for path in Path.cwd().rglob("*") if path.is_file()}
+        files = [Path(path) for path in ("Cargo.toml", "Cargo.lock", "integration/Cargo.lock", "CHANGELOG.md")]
+        before = {path: path.read_bytes() for path in files}
         with self.assertRaisesRegex(ValueError, "integration/Cargo.lock"):
-            prepare("0.1.1", "Notes")
-        self.assertEqual({path: path.read_bytes() for path in before}, before)
+            prepare("0.1.1", "Notes", self.base)
+        self.assertEqual({path: path.read_bytes() for path in files}, before)
+
+    def test_reviewed_notes_include_main_changes_after_preparation(self):
+        before = self.commit("Fix the runtime response")
+        prepare("0.1.1", "Edited notes.", self.base)
+        self.commit("Prepare release")
+        notes = reviewed_notes("release/v0.1.1", before)
+        self.assertIn("Edited notes.", notes)
+        self.assertIn("Fix the runtime response", notes)
+        self.assertNotIn("Initial SDK", notes)
+        self.assertNotIn("Prepare release", notes)
+
+    def test_reject_reserved_heading_and_existing_empty_section(self):
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            prepare("0.1.1", "Notes\n\n## v0.3.0", self.base)
+        with Path("CHANGELOG.md").open("a") as changelog:
+            changelog.write("\n## v0.1.1\n")
+        with self.assertRaisesRegex(ValueError, "already contains"):
+            prepare("0.1.1", "Notes", self.base)
+
+    def test_release_pr_validates_branch_and_edited_heading(self):
+        prepare("0.1.1", "Notes", self.base)
+        with self.assertRaisesRegex(ValueError, "release branch"):
+            reviewed_notes("release/v9.0.0")
+        path = Path("CHANGELOG.md")
+        path.write_text(path.read_text().replace("## v0.1.1", "## v0.1.1 (2026-12-01)"))
+        with self.assertRaisesRegex(ValueError, "expected ## v0.1.1"):
+            reviewed_notes("release/v0.1.1")
 
 
 class PublishRetryTests(unittest.TestCase):
@@ -103,3 +143,19 @@ class PublishRetryTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match", result.stderr)
         self.assertFalse((self.repo / "cargo-was-called").exists())
+
+    def test_index_delay_after_upload_is_retryable(self):
+        archive = self.repo / "target/package/bedrock-agentcore-1.2.3.crate"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"verified archive")
+        self.env["EXPECTED_CHECKSUM"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.repo / "cargo").write_text("#!/bin/sh\necho \"$1\" >> cargo-calls\n")
+        sleep = self.repo / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.chmod(0o755)
+        (self.repo / "registry-response").write_text("")
+        result = subprocess.run(["bash", str(self.script), "publish"], cwd=self.repo, env=self.env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Rerun the failed job", result.stderr)
+        self.assertEqual((self.repo / "cargo-calls").read_text().splitlines(), ["package", "publish"])

@@ -16,9 +16,7 @@ on:
       changelog:
         description: Optional release notes (defaults to GitHub-generated notes from merged PRs)
         type: string
-  push:
-    branches: [main]
-    paths: [Cargo.toml, CHANGELOG.md]
+  workflow_call:
 
 permissions:
   contents: read
@@ -62,12 +60,21 @@ jobs:
           if [[ -n $CHANGELOG ]]; then
             printf '%s\n' "$CHANGELOG" > "$notes"
           else
-            previous_tag=()
-            if git show-ref --verify --quiet "refs/tags/v$previous"; then previous_tag=(-f "previous_tag_name=v$previous"); fi
-            gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-              -f "tag_name=v$version" -f "target_commitish=$GITHUB_SHA" "${previous_tag[@]}" --jq .body > "$notes"
+            tags=(--match 'v[0-9]*')
+            if [[ $version != *-* ]]; then tags+=(--exclude '*-*'); fi
+            range=(-f "target_commitish=$GITHUB_SHA")
+            if previous_tag=$(git describe --first-parent --tags --abbrev=0 "${tags[@]}" HEAD 2>/dev/null); then
+              range+=(-f "previous_tag_name=$previous_tag")
+            fi
+            if [[ $version != *-* && -z $previous_tag && -n $(git tag --list 'v*-*') ]]; then
+              # The first stable release covers the whole series. GitHub would start at a prerelease.
+              git log --first-parent --reverse --format='* %s (%h)' HEAD > "$notes"
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+                -f "tag_name=v$version" "${range[@]}" --jq .body > "$notes"
+            fi
           fi
-          python3 .github/scripts/release.py prepare "$version" "$notes"
+          python3 .github/scripts/release.py prepare "$version" "$notes" "$GITHUB_SHA"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c "$branch"
@@ -90,40 +97,38 @@ jobs:
   candidate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     permissions:
       contents: read
       pull-requests: read
-      actions: read
     outputs:
       branch: ${{ steps.pr.outputs.branch }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Identify the release PR merged by this push
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" | jq -r --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
-            .[] | select(.merged_at and .merge_commit_sha == $sha and .base.ref == "main" and
-            .head.repo.full_name == $repo and (.head.ref | test("^release/v[0-9][0-9A-Za-z.-]*$"))) |
-            "branch=" + .head.ref' >> "$GITHUB_OUTPUT"
-
-      - name: Wait for CI on the release commit
-        if: steps.pr.outputs.branch != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # CI and Release start independently on the same main push.
-          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yaml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1"
-          while true; do
-            run=$(gh api "$endpoint" --jq '.workflow_runs[0] // {}')
-            if [[ $(jq -r .status <<< "$run") == completed ]]; then
-              jq -r '.html_url + " concluded with " + .conclusion' <<< "$run"
-              jq -e --arg sha "$GITHUB_SHA" '.head_sha == $sha and .conclusion == "success"' <<< "$run"
-              break
+          version=$(python3 .github/scripts/release.py current)
+          previous=$(python3 .github/scripts/release.py current "$BEFORE")
+          if [[ $previous == "$version" ]]; then exit 0; fi
+          branch="release/v$version"
+          for attempt in {1..6}; do
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq -se --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" '
+                any(.[][]; .merged_at and .merge_commit_sha == $sha and .base.ref == "main" and
+                .head.repo.full_name == $repo and .head.ref == $branch)' >/dev/null; then
+              echo "branch=$branch" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
-            sleep 30
+            if (( attempt < 6 )); then sleep 10; fi
           done
+          echo "::error::Version changed from $previous to $version without a matching merged $branch PR for $GITHUB_SHA"
+          exit 1
 
   verify:
     needs: candidate
@@ -158,6 +163,9 @@ jobs:
           echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
       - name: Verify the public crate and record its checksum and contents
         id: package
+        env:
+          BRANCH: ${{ needs.candidate.outputs.branch }}
+          BEFORE: ${{ github.event.before }}
         run: bash .github/scripts/release-package.sh verify
 
   publish:
@@ -201,6 +209,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ needs.candidate.outputs.branch }}
+          BEFORE: ${{ github.event.before }}
         run: |
           tag=${BRANCH#release/}
           version=${tag#v}
@@ -213,7 +222,7 @@ jobs:
           prerelease=()
           if [[ $version == *-* ]]; then prerelease=(--prerelease); fi
           {
-            python3 .github/scripts/release.py notes
+            python3 .github/scripts/release.py notes "$BRANCH" --before "$BEFORE"
             printf '\n    cargo add bedrock-agentcore@%s\n\n' "$version"
             printf '[crates.io](https://crates.io/crates/bedrock-agentcore/%s) · [API documentation](https://docs.rs/bedrock-agentcore/%s/)\n' "$version" "$version"
           } > "$RUNNER_TEMP/release.md"

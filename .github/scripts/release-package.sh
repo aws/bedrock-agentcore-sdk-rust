@@ -25,7 +25,7 @@ case "$1" in
         fi
         # cargo package writes the archive at a stable path and verifies it by compiling it.
         cargo package --locked -p bedrock-agentcore
-        checksum=$(sha256sum "$archive" | cut -d' ' -f1)
+        checksum=$(shasum -a 256 "$archive" | cut -d' ' -f1)
         if [[ -n $published && $published != "$checksum" ]]; then
             echo "crates.io already contains different bytes for $version" >&2
             exit 1
@@ -36,7 +36,7 @@ case "$1" in
             echo "Commit: $(git rev-parse HEAD)"
             echo "SHA-256: $checksum"
             echo
-            python3 .github/scripts/release.py notes
+            python3 .github/scripts/release.py notes "$BRANCH" --before "$BEFORE"
             echo
             echo 'Packaged files'
             echo '```'
@@ -49,7 +49,7 @@ case "$1" in
             # The read-only job compiled these bytes. Repack and compare before
             # upload, without running dependency build scripts with a registry token.
             cargo package --locked --no-verify -p bedrock-agentcore
-            echo "$EXPECTED_CHECKSUM  $archive" | sha256sum --check
+            echo "$EXPECTED_CHECKSUM  $archive" | shasum -a 256 --check
             cargo publish --locked --no-verify --registry crates-io -p bedrock-agentcore
             for _ in {1..12}; do
                 published=$(registry_checksum)
@@ -57,7 +57,10 @@ case "$1" in
                 sleep 5
             done
         fi
-        if [[ $published != "$EXPECTED_CHECKSUM" ]]; then
+        if [[ -z $published ]]; then
+            echo "The crates.io index has not listed $version yet. Rerun the failed job after it appears." >&2
+            exit 1
+        elif [[ $published != "$EXPECTED_CHECKSUM" ]]; then
             echo "Registry checksum for $version does not match the approved archive" >&2
             exit 1
         fi

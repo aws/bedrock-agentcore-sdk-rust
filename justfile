@@ -25,7 +25,6 @@ test:
 
 # Format, lint, documentation and dependency checks.
 check:
-    python3 -m unittest discover -s .github/scripts -p 'test_release.py'
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
     cargo clippy --all-targets --no-default-features --locked -- -D warnings
@@ -40,6 +39,14 @@ check:
     just no-dependency 'aws-|axum|hyper' --no-default-features
     cargo fmt --check --manifest-path integration/Cargo.toml
     cargo clippy --all-targets --all-features --locked --manifest-path integration/Cargo.toml -- -D warnings
+
+# Exercise release tooling locally with uv and jq.
+test-release:
+    uv run --isolated --no-project --python '>=3.11' python -m unittest discover -s .github/scripts -p 'test_release.py'
+
+check-release branch before:
+    uv run --no-project --python '>=3.11' python .github/scripts/release.py notes {{quote(branch)}} --before {{quote(before)}}
+    cargo publish --dry-run --locked --registry crates-io -p bedrock-agentcore
 
 # Scan every commit that HEAD contains for secrets with Rusty Hog. A finding
 # that is not a secret goes in .github/rusty-hog-allowlist.json.
@@ -134,7 +141,7 @@ msrv:
     rustup run "$msrv" cargo build --all-targets {{identity}} --locked
 
 # Every CI job that needs no cloud access. Needs Docker with arm64 emulation.
-ci-local: secrets build test check msrv coverage-unit coverage-local image test-container
+ci-local: secrets build test check test-release msrv coverage-unit coverage-local image test-container
 
 # The Live Integration Test job: deploy the image of this commit to AgentCore
 # Runtime, test it and remove the fixture. Needs AWS credentials for the account

@@ -13,7 +13,7 @@ on:
         required: true
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.sha }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.run_id || inputs.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -44,10 +44,32 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.TESTED_SHA }}
+          fetch-depth: ${{ matrix.name == 'Check' && startsWith(github.head_ref, 'release/v') && '0' || '1' }}
+      - uses: astral-sh/setup-uv@v6
+        if: matrix.name == 'Check'
       - name: Install just
         run: sudo apt-get update && sudo apt-get install -y just
       - name: ${{ matrix.name }}
         run: ${{ matrix.command }}
+      - name: Test release tooling
+        if: matrix.name == 'Check'
+        run: just test-release
+      - name: Validate the release PR
+        if: matrix.name == 'Check' && github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/v')
+        env:
+          BRANCH: ${{ github.head_ref }}
+          BEFORE: ${{ github.event.pull_request.base.sha }}
+        run: just check-release "$BRANCH" "$BEFORE"
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [validation, secrets, coverage-local, container, live, coverage-report]
+    uses: ./.github/workflows/release.yml
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+      id-token: write
 
   secrets:
     name: Secrets Scan
