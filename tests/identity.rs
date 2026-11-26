@@ -270,8 +270,8 @@ fn with_url() -> GetResourceOauth2TokenOutput {
         .build()
 }
 
-/// The handler of `examples/user_federation.rs`: it streams the authorization URL and
-/// then the outcome. This test waits for one poll, which takes five seconds.
+/// A handler that streams the authorization URL and then the outcome, as the tool of
+/// `examples/user_federation.rs` does. This test waits for one poll, which takes five seconds.
 #[tokio::test]
 async fn consent_url_is_streamed_and_the_poll_uses_the_callback_url_of_the_request() {
     let callbacks = Arc::new(Mutex::new(Vec::new()));

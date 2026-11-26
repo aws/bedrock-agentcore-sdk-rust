@@ -20,7 +20,9 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
 }
 ```
 
-The app serves `POST /invocations` and `GET /ping` on port 8080. [examples/echo.rs](examples/echo.rs) is a complete agent.
+The app serves `POST /invocations` and `GET /ping` on port 8080.
+
+This SDK hosts the agent. An agent framework writes it. The examples that call a model use the [Strands Agents SDK for Rust](https://github.com/strands-agents/harness-sdk/pull/6447). [examples/echo.rs](examples/echo.rs) is a complete agent with one tool.
 
 ### Handlers
 
@@ -134,6 +136,8 @@ async fn call_orders(identity: &IdentityClient) -> Result<(), bedrock_agentcore:
 ```
 
 Create one `IdentityClient` at startup from the AWS configuration of the application. Inside an invocation, each request uses the workload access token that AgentCore Runtime sent with it. Elsewhere, give the request a token with `.workload_access_token(..)`. [examples/api_key.rs](examples/api_key.rs) is a complete agent.
+
+An agent framework can run a tool on a task of its own, where the request context of the invocation is missing. Strands does so. A tool that calls AgentCore Identity then carries the `RequestContext` and enters it again with `context::scope`, as the tool in the example does.
 
 AgentCore Runtime sends a workload access token only when the caller names a user: a `runtimeUserId` with IAM authorization, which needs the `bedrock-agentcore:InvokeAgentRuntimeForUser` permission, or a JWT. The documentation of the `identity` module shows how to get a token for a local call.
 

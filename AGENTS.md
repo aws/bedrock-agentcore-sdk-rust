@@ -8,7 +8,7 @@ This repository is the Amazon Bedrock AgentCore SDK for Rust, the crate `bedrock
 | --- | --- |
 | `src/runtime/`, `src/identity/` | The two modules. Unit tests are in `tests.rs` of each module. |
 | `tests/` | Tests that serve an app on a real socket: `contract`, `logging`, `identity`. |
-| `examples/` | One runnable agent for each capability. |
+| `examples/` | One runnable agent for each capability. The agents that call a model are written with the Strands Agents SDK for Rust, a dev-dependency from a git revision until it is published. |
 | `integration/` | A separate crate that is not published. It holds the test agent, its `Dockerfile`, the container and live tests, the fixture script and the bootstrap stack. |
 | `justfile` | Every command that CI runs. |
 | `.github/workflows/ci.yaml` | The CI jobs. Each job calls `just` recipes. |
@@ -33,7 +33,7 @@ Use Rust idioms for the API shape, such as builders, typed errors and extractors
 ## Conventions
 
 - **Features.** The crate must build with the default features, with neither feature, and with each feature alone. `runtime` must not depend on any `aws-` crate. `identity` must not depend on `axum`. With neither feature the crate has no networking dependency. `just check` enforces these rules.
-- **Minimum Rust version.** `rust-version` in `Cargo.toml` is the minimum. Do not use a newer language or library feature. `just msrv` checks it.
+- **Minimum Rust version.** `rust-version` in `Cargo.toml` is the minimum of the library. Do not use a newer language or library feature in `src/`. `just msrv` builds the library with it. The tests and the examples build with the stable toolchain only, because the examples use the Strands Agents SDK, which needs a newer Rust.
 - **Errors.** Public functions return `bedrock_agentcore::Error`. Keep the AWS error code, the request ID and the typed SDK source on errors from a service. Add an `ErrorKind` variant only when a caller can handle it differently.
 - **Secrets.** Never log or return a credential, a token, an authorization URL or a session URI. The test agent replies with a boolean, not with the value. `just secrets` scans every commit with [Rusty Hog](https://github.com/newrelic/rusty-hog). When it reports text that is not a secret, add the text to `.github/rusty-hog-allowlist.json`.
 - **Tests.** Test each capability at the lowest level that can show the behavior, and add one test at each higher level that the capability touches. The levels are unit, socket (`tests/`), container (`integration/tests/container.rs`) and live (`integration/tests/live.rs`, `integration/tests/identity.rs`). Cover the success path and the failure path. Do not repeat a test that a lower level already has.
