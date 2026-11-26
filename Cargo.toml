@@ -9,7 +9,7 @@ repository = "https://github.com/aws/bedrock-agentcore-sdk-rust"
 readme = "README.md"
 keywords = ["aws", "bedrock", "agentcore", "agents"]
 categories = ["api-bindings"]
-exclude = ["/integration", "/.github", "/codecov.yml"]
+include = ["/src/**", "/examples/**", "/tests/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/CHANGELOG.md", "/LICENSE", "/NOTICE"]
 
 [features]
 default = ["runtime", "identity"]
