@@ -6,6 +6,7 @@ image := "agentcore-rust-sdk-test-agent:local"
 revision := `git rev-parse HEAD`
 rust_version := `rustc --version | cut -d' ' -f2`
 rusty_hog := "1.0.11"
+zizmor := "1.33.1"
 
 build:
     cargo build --all-targets --locked
@@ -47,6 +48,11 @@ test-release:
 check-release branch before:
     uv run --no-project --python '>=3.11' python .github/scripts/release.py notes {{quote(branch)}} --before {{quote(before)}}
     cargo publish --dry-run --locked --registry crates-io -p bedrock-agentcore
+
+# Audit the GitHub Actions workflows with zizmor. With GH_TOKEN set, zizmor
+# also checks each pinned commit against GitHub.
+check-workflows:
+    uvx zizmor@{{zizmor}} .github
 
 # Scan every commit that HEAD contains for secrets with Rusty Hog. A finding
 # that is not a secret goes in .github/rusty-hog-allowlist.json.
@@ -142,7 +148,7 @@ msrv:
     rustup run "$msrv" cargo build --lib {{identity}} --locked
 
 # Every CI job that needs no cloud access. Needs Docker with arm64 emulation.
-ci-local: secrets build test check test-release msrv coverage-unit coverage-local image test-container
+ci-local: secrets build test check check-workflows test-release msrv coverage-unit coverage-local image test-container
 
 # The Live Integration Test job: deploy the image of this commit to AgentCore
 # Runtime, test it and remove the fixture. Needs AWS credentials for the account
