@@ -1,10 +1,39 @@
 # Amazon Bedrock AgentCore SDK for Rust
 
-The Rust SDK for [Amazon Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/).
+Host Rust agents on Amazon Bedrock AgentCore Runtime and use AgentCore Identity to get credentials for the services they call.
 
-This crate is under development.
+[Rust API reference](https://docs.rs/bedrock-agentcore) · [Rust examples](examples/) · [AgentCore developer guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/what-is-bedrock-agentcore.html) · [TypeScript SDK](https://github.com/aws/bedrock-agentcore-sdk-typescript) · [Python SDK](https://github.com/aws/bedrock-agentcore-sdk-python)
 
-## Host an agent on AgentCore Runtime
+## Features
+
+| Cargo feature | What it provides | Examples |
+| --- | --- | --- |
+| `runtime` | An HTTP server that runs your async handler and manages invocation context, streaming, and health checks. | [Streaming](examples/streaming.rs), [background work](examples/background.rs), [custom routes](examples/custom_routes.rs), [warmup](examples/warmup.rs) |
+| `identity` | A client built on the AWS SDK for Rust that retrieves API keys and OAuth tokens from AgentCore Identity. | [API keys](examples/api_key.rs), [machine-to-machine OAuth](examples/oauth2_m2m.rs), [user consent](examples/user_federation.rs) |
+
+Both features are enabled by default. To use just one, set `default-features = false` and list the feature you need in `features`. With neither feature, the crate has no networking dependencies.
+
+## Installation
+
+The SDK requires Rust 1.94.1 or later. Create a binary crate for the quick start.
+
+```sh
+cargo new --bin echo-agent
+cd echo-agent
+```
+
+Replace the `[dependencies]` section in `Cargo.toml` with the dependencies for the runtime quick start.
+
+```toml
+[dependencies]
+bedrock-agentcore = { version = "0.1.0", default-features = false, features = ["runtime"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+## Quick start
+
+This handler echoes its input locally without AWS credentials. Save it as `src/main.rs`.
 
 ```rust
 use bedrock_agentcore::{RequestContext, runtime::BedrockAgentCoreApp};
@@ -20,9 +49,41 @@ async fn main() -> Result<(), bedrock_agentcore::Error> {
 }
 ```
 
-The app serves `POST /invocations` and `GET /ping` on port 8080.
+Start the server.
 
-This SDK hosts the agent. An agent framework writes it. The examples that call a model use the [Strands Agents SDK for Rust](https://github.com/strands-agents/harness-sdk/pull/6447). [examples/echo.rs](examples/echo.rs) is a complete agent with one tool.
+```sh
+cargo generate-lockfile
+cargo run --locked
+```
+
+In another terminal, send a JSON request with a session ID. The app also serves `GET /ping` on the same port.
+
+```sh
+curl http://localhost:8080/invocations \
+  -H 'Content-Type: application/json' \
+  -H 'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id: local-session' \
+  -d '{"prompt":"hello"}'
+```
+
+```json
+{"echo":{"prompt":"hello"},"session_id":"local-session"}
+```
+
+### Try a model-backed agent
+
+You can use any agent framework that you can call from an async Rust handler. The streaming example uses Strands and requires Rust 1.96 or later. Configure AWS credentials and a Region with access to the example's Bedrock model, then stop the echo server and run this command from a checkout of this repository.
+
+```sh
+cargo run --locked --example streaming
+```
+
+Use the `curl -N` command in the streaming example to see the reply as it arrives. [Streaming example](examples/streaming.rs) · [Agent with a weather tool](examples/echo.rs) · [Strands Agents SDK for Rust](https://github.com/strands-agents/harness-sdk/tree/9c5d95105a8660e78b166ca40a7ba99f8d67d0f9/strands-rs)
+
+## Deployment
+
+Package your Rust binary in a container image that matches the runtime's CPU architecture (ARM64 by default). Push the image to Amazon ECR and create an AgentCore Runtime with the image URI and an execution role. The SDK serves the default HTTP endpoints on port 8080. The deployment guide walks through creating the runtime and invoking the deployed agent. [Custom agent deployment guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/getting-started-custom.html)
+
+## Host an agent on AgentCore Runtime
 
 ### Handlers
 
@@ -179,7 +240,7 @@ async fn read_calendar(identity: &IdentityClient) -> Result<(), bedrock_agentcor
 
 The application also needs a callback endpoint that completes the consent for the right user. See [OAuth2 authorization URL session binding](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/oauth2-authorization-url-session-binding.html). AgentCore Runtime does not send the URL of that endpoint to the agent, so set it with `.callback_url(..)`.
 
-`.into_stream()` returns the authorization URL and the token as the items of a stream, for an agent that sends both to its caller. [examples/oauth2_m2m.rs](examples/oauth2_m2m.rs) and [examples/user_federation.rs](examples/user_federation.rs) are complete agents. The second one streams the authorization URL to its caller.
+With `.into_stream()`, send an `Oauth2Event::AuthorizationUrl` only to the user who started the request. When the stream yields `Oauth2Event::Token`, use the access token inside the agent to call the downstream service. Return the service result or an authorization status to the caller. [User consent example](examples/user_federation.rs)
 
 To call another AgentCore service for the same user, use the generated client of the `IdentityClient`. Its `Invoke*` operations, such as `InvokeAgentRuntime` and `InvokeCodeInterpreter`, forward the current invocation's workload access token by default.
 
@@ -211,15 +272,6 @@ let s3 = aws_sdk_s3::Client::new(&config);
 - Where the service does not support the exchange, the clients use the execution role credentials.
 - A task started with `tokio::spawn` needs `context::scope`, as for the workload access token.
 - A child process, such as the AWS CLI, uses the execution role credentials.
-
-## Features
-
-| Feature | Default | Provides |
-| --- | --- | --- |
-| `runtime` | yes | The HTTP server for AgentCore Runtime. |
-| `identity` | yes | The client of AgentCore Identity. It depends on the AWS SDK for Rust. |
-
-Each feature can be used alone, for example `default-features = false, features = ["runtime"]` for an agent that does not use AgentCore Identity. With neither, the crate has no networking dependencies.
 
 ## Development
 
